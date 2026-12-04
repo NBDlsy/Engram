@@ -22,17 +22,35 @@ const browserPath = [
 assert.ok(browserPath, '请安装 Chrome/Chromium，或用 ENGRAM_BROWSER_PATH 指定浏览器路径');
 
 const assetBase = '/scripts/extensions/third-party/Engram/';
-const assets = new Map([manifest.js, manifest.css].map(file => [assetBase + file, file]));
+const cachedAssetBase = '/scripts/extensions/third-party/Engram-cached/';
+const assetFiles = [manifest.js, manifest.css, 'dist/index.js', 'dist/style.css'];
+const assets = new Map([assetBase, cachedAssetBase].flatMap(base => assetFiles.map(file => [base + file, file])));
+let oldScriptRequests = 0;
 const hostMarkup = nested => `<div id="top-settings-holder">${nested ? '<div>' : ''}<div id="WI-SP-button"></div>${nested ? '</div>' : ''}</div><div id="leftSendForm"></div>`;
 const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === `${cachedAssetBase}dist/index.js`) {
+        oldScriptRequests++;
+        res.setHeader('Content-Type', 'text/javascript');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.end('window.__cachedOldEngram = true;');
+        return;
+    }
     if (url.pathname === '/') {
+        if (url.searchParams.has('prime')) {
+            res.setHeader('Content-Type', 'text/html');
+            res.end(`<script type="module" src="${cachedAssetBase}dist/index.js"></script>`);
+            return;
+        }
         const delayed = url.searchParams.has('delayed');
         const nested = url.searchParams.has('nested');
         const stalled = url.searchParams.has('stalled');
         const memory = url.searchParams.has('memory');
+        const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
+        const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
+        const styleFile = url.searchParams.has('legacy') ? 'dist/style.css' : manifest.css;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${assetBase + manifest.css}"></head><body>
+        res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${base + styleFile}"></head><body>
             <div id="host-ui">${delayed ? '' : hostMarkup(nested)}</div>
             <script>
             window.__errors = [];
@@ -55,7 +73,7 @@ const server = createServer((req, res) => {
             };` : ''}
             ${delayed ? `setTimeout(() => document.getElementById('host-ui').innerHTML = ${JSON.stringify(hostMarkup(nested))}, 1500);` : ''}
             </script>
-            <script type="module" src="${assetBase + manifest.js}"></script>
+            <script type="module" src="${base + scriptFile}"></script>
             </body></html>`);
         return;
     }
@@ -139,6 +157,9 @@ try {
         { name: '宿主界面重绘', query: '', redraw: true },
         { name: '列表选中重复并批量删除', query: '?memory=1', memory: true },
         { name: '窄屏显示选中重复文字并可清理', query: '?memory=1', memory: true, mobile: true },
+        { name: '已选中 5 条记录时仍可选中重复', query: '?memory=1', memory: true, selectedFive: true },
+        { name: '旧脚本长期缓存存在时加载新版本', query: '?memory=1&cached=1', memory: true, cached: true },
+        { name: '旧清单固定入口转发到新版本', query: '?memory=1&legacy=1', memory: true },
     ];
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
@@ -149,6 +170,12 @@ try {
             });
             const run = String(index);
             const separator = scenario.query ? '&' : '?';
+            if (scenario.cached) {
+                await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/?prime=1` });
+                await waitFor('window.__cachedOldEngram === true');
+                assert.ok(await evaluate(`fetch('${cachedAssetBase}dist/index.js', { cache: 'force-cache' }).then(response => response.text()).then(text => text.includes('__cachedOldEngram'))`));
+                assert.equal(oldScriptRequests, 1, '旧脚本应已进入浏览器缓存');
+            }
             await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/${scenario.query}${separator}run=${run}` });
             await waitFor(`document.readyState === 'complete' && window.__browserRun === ${JSON.stringify(run)}`);
             await assertEntrances();
@@ -176,8 +203,10 @@ try {
                 assert.equal(button.text, '选中重复');
                 assert.equal(button.visible, true, '按钮必须位于可视区域');
                 assert.equal(button.narrow, Boolean(scenario.mobile));
-                if (!scenario.mobile) {
-                    assert.ok(await evaluate(`document.body.innerText.includes(${JSON.stringify(`v${manifest.version}`)})`), '页面必须显示实际构建版本');
+                assert.equal(await evaluate(`document.querySelector('[data-engram-version]')?.textContent.trim()`), `v${manifest.version}`);
+                if (scenario.cached) {
+                    assert.equal(await evaluate('Boolean(window.__cachedOldEngram)'), false, '不得执行旧 URL 缓存中的脚本');
+                    assert.equal(oldScriptRequests, 1);
                 }
                 await evaluate(`new Promise((resolve, reject) => {
                     const request = indexedDB.open('Engram_browser-dedup');
@@ -186,6 +215,7 @@ try {
                         const db = request.result;
                         const tx = db.transaction('events', 'readwrite');
                         const table = tx.objectStore('events');
+                        table.clear();
                         const base = {
                             summary: '购物:\\nAlice 买了苹果', level: 0, significance_score: 0.5,
                             is_archived: false, is_embedded: false,
@@ -195,12 +225,21 @@ try {
                         table.put({ ...base, id: 'keep', timestamp: 1, is_locked: true });
                         table.put({ ...base, id: 'duplicate', timestamp: 2 });
                         table.put({ ...base, id: 'different-event', summary: '遇见朋友', timestamp: 3 });
+                        ${scenario.selectedFive ? `table.put({ ...base, id: 'extra-1', summary: '去图书馆', timestamp: 4 });
+                        table.put({ ...base, id: 'extra-2', summary: '回家', timestamp: 5 });` : ''}
                         tx.oncomplete = () => { db.close(); resolve(true); };
                         tx.onerror = () => { db.close(); reject(tx.error); };
                     };
                 })`);
-                await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: button.x, y: button.y, button: 'left', clickCount: 1 });
-                await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: button.x, y: button.y, button: 'left', clickCount: 1 });
+                if (scenario.selectedFive) {
+                    await evaluate(`document.querySelector('button[title="刷新"]').click()`);
+                    await waitFor(`Array.from(document.querySelectorAll('span')).some(span => span.textContent === '5 项')`);
+                    await evaluate(`document.querySelector('input[type="checkbox"]').click()`);
+                    await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (5)"]')`);
+                }
+                const point = await evaluate(`(() => { const rect = document.querySelector('button[aria-label="选中重复"]').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()`);
+                await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+                await call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
                 await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
                 await evaluate(`window.confirm = () => true; document.querySelector('button[aria-label="删除选中项目 (1)"]').click()`);
                 await waitFor(`!document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
@@ -214,7 +253,7 @@ try {
                         read.onerror = () => { db.close(); reject(read.error); };
                     };
                 })`);
-                assert.deepEqual(ids.sort(), ['different-event', 'keep']);
+                assert.deepEqual(ids.sort(), scenario.selectedFive ? ['different-event', 'extra-1', 'extra-2', 'keep'] : ['different-event', 'keep']);
                 assert.deepEqual(await evaluate('window.__errors'), []);
             }
             console.log(`PASS ${scenario.name}`);

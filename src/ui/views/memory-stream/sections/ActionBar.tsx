@@ -27,7 +27,7 @@ interface ActionBarProps {
     onMobileActionsToggle: () => void;
     onMobileActionsClose: () => void;
     onCreate?: () => void;
-    onSelectDuplicates?: () => void;
+    onSelectDuplicates: () => void;
 }
 
 export const ActionBar: React.FC<ActionBarProps> = ({
@@ -84,7 +84,7 @@ export const ActionBar: React.FC<ActionBarProps> = ({
             </button>
 
             {/* 批量删除 */}
-            {viewTab === 'list' && onSelectDuplicates && (
+            {viewTab === 'list' && (
                 <button
                     onClick={onSelectDuplicates}
                     disabled={isLoading || hasChanges}

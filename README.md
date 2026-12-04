@@ -83,9 +83,9 @@ pnpm run dev:watch
 
 ### 发布修改
 
-功能或修复发布时，同步更新 `package.json`、`manifest.json` 的版本号，在 `CHANGELOG.md` 顶部记录同一版本及日期，并运行 `pnpm run build` 重建 `dist/`。构建会自动检查版本、更新日志与发布入口是否一致。
+功能或修复发布时，同步更新 `package.json`、`manifest.json` 的版本号及清单中的 `dist/index-版本号.js`、`dist/style-版本号.css`，在 `CHANGELOG.md` 顶部记录同一版本及日期，并运行 `pnpm run build` 重建 `dist/`。构建会自动检查版本、更新日志与发布入口是否一致。固定的 `dist/index.js`、`dist/style.css` 作为兼容转发入口保留。
 
-提交并推送发布时须包含源码、清单、更新日志和构建产物；酒馆安装更新读取远端仓库中的 `dist/`。完成后刷新酒馆，在 Engram 侧栏核对实际加载版本。
+提交并推送发布时须包含源码、清单、更新日志和构建产物；酒馆安装更新读取远端仓库中的 `dist/`，新增的版本化文件也必须提交。完成后刷新酒馆，在 Engram 顶部核对「当前运行版本」。
 
 更新检查和仓库链接使用 `manifest.json` 的 `homePage`，当前发布仓库为 `NBDlsy/Engram`。
 

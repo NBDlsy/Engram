@@ -15,6 +15,9 @@ const changelogVersion = /^## \[([^\]]+)\]/m.exec(read('CHANGELOG.md'))?.[1];
 if (changelogVersion !== manifest.version) {
     throw new Error('发布版本不一致：CHANGELOG.md 首条版本与 manifest.json');
 }
+if (manifest.js !== `dist/index-${manifest.version}.js` || manifest.css !== `dist/style-${manifest.version}.css`) {
+    throw new Error('正式脚本和样式入口必须包含当前版本号，防止复用旧缓存');
+}
 const repositoryUrl = value => value?.replace(/^git\+/, '').replace(/\.git\/?$/, '').replace(/\/$/, '');
 if (repositoryUrl(pkg.homepage) !== repositoryUrl(manifest.homePage) ||
     repositoryUrl(pkg.repository?.url) !== repositoryUrl(manifest.homePage)) {
@@ -37,5 +40,12 @@ if (syntax.status !== 0) {
 const bundle = read(manifest.js);
 if (!['"', "'", '`'].some(quote => bundle.includes(`${quote}${manifest.version}${quote}`))) {
     throw new Error('扩展入口未包含当前版本，请重新运行 pnpm build');
+}
+if (!read(manifest.html).includes(manifest.js.split('/').at(-1)) || !read(manifest.html).includes(manifest.css.split('/').at(-1))) {
+    throw new Error('构建 HTML 入口没有引用当前版本脚本或样式');
+}
+if (read('dist/index.js').trim() !== `import './index-${manifest.version}.js';` ||
+    read('dist/style.css').trim() !== `@import url('./style-${manifest.version}.css');`) {
+    throw new Error('旧路径兼容入口没有指向当前版本');
 }
 console.log(`Engram ${manifest.version} 发布文件检查通过`);

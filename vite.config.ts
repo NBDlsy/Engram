@@ -5,14 +5,25 @@ import mdx from '@mdx-js/rollup';
 import remarkGfm from 'remark-gfm';
 import path from 'path';
 import { execSync } from 'child_process';
+import manifest from './manifest.json';
 
 const commitHash = 'unknown'; // Git hash is now detected at runtime via tavern API
+const scriptFile = path.basename(manifest.js);
+const styleFile = path.basename(manifest.css);
 
 export default defineConfig(({ mode }) => ({
     plugins: [
         // MDX 支持 - 必须在 react() 之前
         mdx({ remarkPlugins: [remarkGfm] }),
         react(),
+        {
+            name: 'engram-legacy-assets',
+            generateBundle() {
+                // 兼容旧清单和外部加载器；正式入口使用版本化文件避免旧地址缓存。
+                this.emitFile({ type: 'asset', fileName: 'index.js', source: `import './${scriptFile}';\n` });
+                this.emitFile({ type: 'asset', fileName: 'style.css', source: `@import url('./${styleFile}');\n` });
+            },
+        },
     ],
 
     // 开发服务器配置
@@ -40,15 +51,14 @@ export default defineConfig(({ mode }) => ({
         emptyDirOnBuild: true,
 
         rollupOptions: {
-            // 模式转型：移除 build.lib 后的新入口定义依赖于 index.html
-            // 这里我们配置输出，确保尽管是 App 模式，最终产物名仍为 index.js
+            // 正式入口由清单指定，并随发布版本变更 URL。
             output: {
                 inlineDynamicImports: true,
-                entryFileNames: 'index.js',
+                entryFileNames: scriptFile,
                 chunkFileNames: '[name].js',
                 assetFileNames: (assetInfo) => {
                     if (assetInfo.name?.endsWith('.css')) {
-                        return 'style.css';
+                        return styleFile;
                     }
                     return 'assets/[name][extname]';
                 },
