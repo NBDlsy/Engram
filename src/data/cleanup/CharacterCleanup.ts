@@ -4,6 +4,7 @@ import { getSTContext } from '@/integrations/tavern';
 import { callPopup } from '@/integrations/tavern';
 import { WorldInfoService } from '@/integrations/tavern/worldbook';
 import { notificationService } from '@/ui/services/NotificationService';
+import { chatManager } from '@/data/ChatManager';
 
 /**
  * CharacterDeleteService - 联动删除服务
@@ -24,6 +25,12 @@ export class CharacterDeleteService {
             }
 
             // 监听角色删除事件
+            const saveOwner = () => chatManager.saveCharacterName().catch(error => {
+                Logger.warn(LogModule.DATA_CLEANUP, '保存聊天角色归属失败', error);
+            });
+            context.eventSource.on(context.event_types.CHAT_CHANGED || 'chat_id_changed', saveOwner);
+            void saveOwner();
+
             if (context.event_types.CHARACTER_DELETED) {
                 context.eventSource.on(context.event_types.CHARACTER_DELETED, this.onCharacterDeleted.bind(this));
                 Logger.debug(LogModule.DATA_CLEANUP, '监听 CHARACTER_DELETED 事件');
@@ -68,14 +75,16 @@ export class CharacterDeleteService {
         let matchedChatIds: string[] = [];
         if (settings.deleteIndexedDB) {
             try {
-                const { listAllChatIds } = await import('@/data/db');
+                const { listAllChatIds, getDbForChat } = await import('@/data/db');
                 const allIds = await listAllChatIds();
-                
-                // 逃逸正则字符，匹配前缀
-                const escapedName = characterName.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
-                const nameRegex = new RegExp(`^${escapedName}(\\s|-|_|$)`, 'i');
-                
-                matchedChatIds = allIds.filter(id => nameRegex.test(id));
+                const avatar = characterData?.avatar;
+                // 无可靠归属的旧库保留，由用户在数据库管理中清理。
+                if (typeof avatar === 'string' && avatar.length > 0) {
+                    for (const id of allIds) {
+                        const owner = await getDbForChat(id).meta.get('character_avatar');
+                        if (owner?.value === avatar) {matchedChatIds.push(id);}
+                    }
+                }
                 
                 if (matchedChatIds.length > 0) {
                     Logger.info(LogModule.DATA_CLEANUP, `发现 ${matchedChatIds.length} 个关联聊天数据`, matchedChatIds);

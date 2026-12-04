@@ -4,6 +4,9 @@
 
 import { SettingsManager } from "@/config/settings";
 import { eventWatcher } from '@/core/events/EventWatcher';
+import { getDbForChat } from '@/data/db';
+import { getEventSource } from '@/data/EventIdentity';
+import { ChatHistoryHelper } from '@/integrations/tavern/chat/chatHistory';
 import { useMemoryStore } from '@/state/memoryStore'; // Used for setLastSummarizedFloor
 import { notificationService } from '@/ui/services/NotificationService';
 import type {
@@ -412,6 +415,25 @@ class SummarizerService {
             if (startFloor > endFloor) {return null;}
 
             const range: [number, number] = [startFloor, endFloor];
+            if (!chatId) {return null;}
+            const sourceText = ChatHistoryHelper.getChatHistory(range);
+            const source = getEventSource('chat', range, sourceText);
+            const existing = await getDbForChat(chatId).events.filter(event =>
+                event.level === 0 && event.source?.kind === source.kind &&
+                event.source?.fingerprint === source.fingerprint &&
+                event.source_range?.start_index === startFloor && event.source_range?.end_index === endFloor,
+            ).toArray();
+            WorkflowEngine.assertActive({ chatId, signal: cancelSignal });
+            if (sourceText.trim() && existing.length > 0) {
+                // 重置进度后再次扫描也只复用已有结果，仍需推进进度以继续处理后续楼层。
+                await useMemoryStore.getState().saveEvents(existing, {
+                    chatId, source, lastSummarizedFloor: endFloor,
+                    assertActive: () => WorkflowEngine.assertActive({ chatId, signal: cancelSignal }),
+                });
+                await this.getLastSummarizedFloor();
+                if (manual) {notificationService.info('这段对话已总结，已保留原有记忆', 'Engram');}
+                return null;
+            }
             this.log('info', '准备总结', {
                 autoHide: this.config.autoHide,
                 bufferSize: this.config.bufferSize,
@@ -473,11 +495,11 @@ class SummarizerService {
             };
 
             if (Array.isArray(savedEvents) && savedEvents.length > 0) {
-                SettingsManager.incrementStatistic('totalEvents', savedEvents.length);
+                SettingsManager.incrementStatistic('totalEvents', context.metadata.insertedEventCount ?? savedEvents.length);
             }
 
             // Update local state (redundant if SaveEvent updated store, but safe)
-            this._lastSummarizedFloor = endFloor;
+            await this.getLastSummarizedFloor();
             this.summaryHistory.push(result);
 
             // V1.0.5: 联动触发精简 - 总结完成后检查是否需要精简

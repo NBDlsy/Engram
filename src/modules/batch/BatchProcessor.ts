@@ -63,7 +63,7 @@ class BatchProcessor {
         const finalState = this.engine.getQueueState();
         if (finalState.tasks.some(t => t.status === 'error')) {
             notificationService.error('批量处理结束，部分任务失败，请查看控制台', 'Engram Batch');
-        } else if (!finalState.isPaused && !finalState.isRunning && finalState.tasks.length > 0) {
+        } else if (!finalState.isPaused && !finalState.isRunning && finalState.tasks.length > 0 && finalState.tasks.every(t => t.status === 'done')) {
             notificationService.success('批量处理全部完成', 'Engram Batch');
         }
     }
@@ -86,8 +86,8 @@ class BatchProcessor {
         const finalState = this.engine.getQueueState();
         if (finalState.tasks.some(t => t.status === 'error')) {
             notificationService.error('文本导入发生错误，请查看控制台', 'Engram Batch');
-        } else if (!finalState.isPaused && !finalState.isRunning && finalState.tasks.length > 0) {
-            notificationService.success('长文本导入完成并已量化落库', 'Engram Batch');
+        } else if (!finalState.isPaused && !finalState.isRunning && finalState.tasks.length > 0 && finalState.tasks.every(t => t.status === 'done')) {
+            notificationService.success('长文本导入完成，记忆已保存', 'Engram Batch');
         }
     }
 

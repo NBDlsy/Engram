@@ -7,6 +7,11 @@ export class BatchUtils {
      * 将长文本切分为带重叠区的小块
      */
     static chunkText(text: string, chunkSize: number, overlapSize: number): string[] {
+        if (!Number.isFinite(chunkSize) || chunkSize < 1 || !Number.isFinite(overlapSize) || overlapSize < 0) {
+            throw new Error('文本分片大小必须大于 0，重叠大小不能为负数');
+        }
+        chunkSize = Math.floor(chunkSize);
+        overlapSize = Math.floor(overlapSize);
         // 防御性校验：overlapSize >= chunkSize 会导致 start 指针无法前进（死循环）
         if (overlapSize >= chunkSize) {
             Logger.warn(LogModule.BATCH, `overlapSize(${overlapSize}) >= chunkSize(${chunkSize})，强制修正`, {});
@@ -48,7 +53,7 @@ export class BatchUtils {
 
         // 3. 执行宏替换 (逻辑同步 BuildPrompt)
         const variables: Record<string, string> = {
-            '{{chatHistory}}': MacroService.getChatHistory(),
+            '{{chatHistory}}': chunk,
             '{{engramSummaries}}': MacroService.getSummaries(),
             '{{userInput}}': chunk,
             '{{worldbookContext}}': MacroService.getWorldbookContext(),

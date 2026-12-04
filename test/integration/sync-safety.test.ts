@@ -113,6 +113,49 @@ afterEach(() => {
 });
 
 describe('同步数据隔离、旧文件兼容与大文件', () => {
+    it.each(['autoSyncDownload', 'autoSync', 'download'] as const)('下载期间新增记忆不被覆盖：%s', async method => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        vi.spyOn(syncService, 'getRemoteStatus').mockResolvedValue({ exists: true, timestamp: 2000 });
+        let finish!: (response: Response) => void;
+        let enter!: () => void;
+        const entered = new Promise<void>(resolve => { enter = resolve; });
+        vi.mocked(fetch).mockImplementationOnce(() => {
+            enter();
+            return new Promise<Response>(resolve => { finish = resolve; });
+        });
+        const pending = syncService[method](chatId);
+        await entered;
+        // 模拟另一个标签页写入，且仍在 lastModified 的 500ms 防抖窗口内。
+        const otherTab = new (db.constructor as typeof import('@/data/db').ChatDatabase)(chatId);
+        await otherTab.events.add(event('new-local'));
+        otherTab.close();
+        expect((await db.meta.get('lastModified'))?.value).toBe(1000);
+        finish(streamed(JSON.stringify({ events: [event('remote')], entities: [], meta: { chatId, lastModified: 2000 } })));
+        const result = await pending;
+        if (method !== 'autoSyncDownload') {expect(result).toBe('conflict');}
+        expect(await db.events.get('new-local')).toBeDefined();
+        expect(await db.events.get('remote')).toBeUndefined();
+        expect((await db.meta.get('lastModified'))?.value).toBe(1000);
+    });
+
+    it('覆盖检查同时保护实体和进度元数据', async () => {
+        const db = await seed(chatId);
+        const snapshot = await exportChatData(db);
+        await db.meta.put({ key: 'scope_state', value: { last_summarized_floor: 88 } });
+        const { importChatData } = await import('@/data/db');
+        await expect(importChatData(db, { events: [], entities: [], meta: {} }, snapshot)).rejects.toThrow('本地记忆发生变化');
+        expect(await db.events.count()).toBe(1);
+        expect((await db.meta.get('scope_state'))?.value).toEqual({ last_summarized_floor: 88 });
+    });
+
+    it('状态检查之后远程文件变旧时不覆盖本地', async () => {
+        const db = await seed(chatId);
+        vi.spyOn(syncService, 'getRemoteStatus').mockResolvedValue({ exists: true, timestamp: 2000 });
+        files.set(getSyncFileName(chatId), JSON.stringify({ events: [], entities: [], meta: { chatId, lastModified: 500 } }));
+        expect(await syncService.autoSync(chatId)).toBe('synced');
+        expect(await db.events.count()).toBe(1);
+    });
     it('中文、大小写和长聊天名使用不同且长度受控的文件', async () => {
         const ids = [`${chatId}-甲`, `${chatId}-乙`, `${chatId}-A`, `${chatId}-a`, `${chatId}-${'长名称'.repeat(200)}`];
         for (const id of ids) {

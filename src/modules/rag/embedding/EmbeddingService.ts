@@ -270,10 +270,10 @@ export class EmbeddingService {
      * 为指定的 EventNode 生成嵌入
      */
     public async embedEvent(event: EventNode): Promise<number[]> {
+        const chatId = getCurrentChatId();
         const embedding = await this.embed(event.summary);
 
         // 更新数据库
-        const chatId = getCurrentChatId();
         if (chatId) {
             const db = tryGetDbForChat(chatId);
             if (db) {

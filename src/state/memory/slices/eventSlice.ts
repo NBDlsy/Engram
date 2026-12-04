@@ -1,6 +1,7 @@
 import { generateShortUUID } from '@/core/utils';
 import { chatManager } from '@/data/ChatManager';
 import { getDbForChat } from '@/data/db';
+import { getEventContentKey } from '@/data/EventIdentity';
 import type { EventNode } from '@/data/types/graph';
 import { getCurrentChatId, WorldInfoService } from '@/integrations/tavern';
 import type { StateCreator } from 'zustand';
@@ -11,6 +12,9 @@ export interface SaveEventsOptions {
     lastSummarizedFloor?: number;
     /** 可选的提交校验；抛错时撤销整个批次及进度。 */
     assertActive?: () => void;
+    source?: EventNode['source'];
+    /** 提交完成后返回实际新增数，避免重复提取虚增统计。 */
+    onCommitted?: (insertedCount: number) => void;
 }
 
 export interface EventState {
@@ -65,31 +69,77 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
 
         const events: EventNode[] = eventsData.map(data => ({
             ...data,
+            ...(options.source ? { source: options.source } : {}),
             id: generateShortUUID('evt_'),
             is_archived: data.is_archived ?? false,
             is_embedded: data.is_embedded ?? false,
             timestamp: data.timestamp ?? Date.now(),
         }));
 
+        let savedEvents: EventNode[] = [];
+        let insertedEvents: EventNode[] = [];
+        let committedFloor: number | undefined;
+
         // 总结事件与对应楼层必须同时提交，失败或取消时一起回滚。
         const tables = options.lastSummarizedFloor !== undefined ? [db.events, db.meta] : [db.events];
         await db.transaction('rw', tables, async () => {
             options.assertActive?.();
-            await db.events.bulkAdd(events);
+            const existingEvents = await db.events.toArray();
+            const sourceEvents = options.source ? existingEvents.filter(event =>
+                event.source?.kind === options.source!.kind &&
+                event.source?.fingerprint === options.source!.fingerprint &&
+                event.level === events[0].level &&
+                event.source_range?.start_index === events[0].source_range?.start_index &&
+                event.source_range?.end_index === events[0].source_range?.end_index,
+            ) : [];
+            if (sourceEvents.length > 0) {
+                // 输入相同但模型换了一种说法时，也不能再追加整组事件。
+                savedEvents = sourceEvents;
+            } else {
+                const byContent = new Map<string, EventNode>();
+                for (const event of existingEvents) {
+                    const key = getEventContentKey(event);
+                    if (key && !byContent.has(key)) {byContent.set(key, event);}
+                }
+                const seenIds = new Set<string>();
+                for (const event of events) {
+                    const key = getEventContentKey(event);
+                    const existing = key ? byContent.get(key) : undefined;
+                    let saved = existing ?? event;
+                    // 老记录精确匹配后补记来源，后续同一输入无需再次调用模型。
+                    if (existing && options.source && !existing.source) {
+                        saved = { ...existing, source: options.source };
+                        await db.events.update(existing.id, { source: options.source });
+                        if (key) {byContent.set(key, saved);}
+                    }
+                    if (!existing) {
+                        insertedEvents.push(event);
+                        if (key) {byContent.set(key, event);}
+                    }
+                    if (!seenIds.has(saved.id)) {
+                        savedEvents.push(saved);
+                        seenIds.add(saved.id);
+                    }
+                }
+                if (insertedEvents.length > 0) {await db.events.bulkAdd(insertedEvents);}
+            }
             if (options.lastSummarizedFloor !== undefined) {
-                await chatManager.updateState({ last_summarized_floor: options.lastSummarizedFloor }, chatId);
+                const state = await chatManager.getState(chatId);
+                committedFloor = Math.max(state.last_summarized_floor, options.lastSummarizedFloor);
+                await chatManager.updateState({ last_summarized_floor: committedFloor }, chatId);
             }
             options.assertActive?.();
         });
 
         if (getCurrentChatId() === chatId) {
             set((state: any) => ({
-                recentEvents: [...state.recentEvents, ...events].slice(-10),
-                ...(options.lastSummarizedFloor !== undefined ? { lastSummarizedFloor: options.lastSummarizedFloor } : {}),
+                recentEvents: [...state.recentEvents, ...insertedEvents].slice(-10),
+                ...(committedFloor !== undefined ? { lastSummarizedFloor: committedFloor } : {}),
             }));
         }
 
-        return events;
+        options.onCommitted?.(insertedEvents.length);
+        return savedEvents;
     },
 
     importDatabase: async (sourceDbName: string) => {

@@ -1,7 +1,7 @@
 import { LogModule, Logger } from '@/core/logger';
 import { getRequestHeaders, getSTContext } from '@/integrations/tavern';
 import type { ChatDataDump} from '@/data/db';
-import { getDbForChat, exportChatData, importChatData } from '@/data/db';
+import { getDbForChat, exportChatData, importChatData, SyncConflictError } from '@/data/db';
 import { debounce } from 'lodash';
 import { SettingsManager } from '@/config/settings';
 import { notificationService } from '@/ui/services/NotificationService';
@@ -272,8 +272,10 @@ class SyncService {
     /**
      * 下载并导入数据
      */
-    public async download(chatId: string, confirmLegacy?: ConfirmLegacySync): Promise<string> {
+    public async download(chatId: string, confirmLegacy?: ConfirmLegacySync, expectedLocal?: ChatDataDump): Promise<string> {
         try {
+            const db = getDbForChat(chatId);
+            const localSnapshot = expectedLocal ?? await exportChatData(db);
             Logger.info(MODULE, `Downloading for ${chatId}...`);
             const remote = await this.fetchRemoteFile(chatId);
             if (!remote) {return 'no_data';}
@@ -293,6 +295,10 @@ class SyncService {
                 });
                 if (!confirmed) {return 'cancelled';}
             }
+            // 状态查询和文件下载是两次请求，实际取到的文件也必须比本地更新。
+            if (expectedLocal && (Number(meta.lastModified) || 0) <= (Number(expectedLocal.meta.lastModified) || 0)) {
+                return 'synced';
+            }
 
             // 恢复旧数据时补充归属，保留原时间戳及其他元数据。
             dump.meta = { ...meta, chatId };
@@ -302,10 +308,9 @@ class SyncService {
 
             Logger.debug(MODULE, `接收数据: ${dump.events?.length} 事件, ${dump.entities?.length} 实体`);
 
-            const db = await getDbForChat(chatId);
             this.importingChats.set(chatId, (this.importingChats.get(chatId) || 0) + 1);
             try {
-                await importChatData(db, dump);
+                await importChatData(db, dump, localSnapshot);
             } finally {
                 const remaining = (this.importingChats.get(chatId) || 1) - 1;
                 if (remaining > 0) {this.importingChats.set(chatId, remaining);}
@@ -326,6 +331,11 @@ class SyncService {
 
             return 'success';
         } catch (error) {
+            if (error instanceof SyncConflictError) {
+                Logger.warn(MODULE, error.message);
+                notificationService.warning(error.message, 'Engram');
+                return 'conflict';
+            }
             Logger.error(MODULE, `Download failed for ${chatId}`, error);
             return 'error';
         }
@@ -339,19 +349,18 @@ class SyncService {
         const config = SettingsManager.getSettings().syncConfig;
         if (!config?.enabled || !config?.autoSync) {return;}
 
+        const localSnapshot = await exportChatData(getDbForChat(chatId));
         const remoteStatus = await this.getRemoteStatus(chatId);
         if (!remoteStatus.exists || remoteStatus.requiresConfirmation) {return;}
 
         // 检查本地时间
         // 检查本地时间 (lastModified)
-        const db = await getDbForChat(chatId);
-        const localMeta = await db.meta.get('lastModified');
-        const localTs = (localMeta?.value as number) || 0;
+        const localTs = Number(localSnapshot.meta.lastModified) || 0;
 
         // 如果远程更新
         if (remoteStatus.timestamp > localTs) {
             Logger.info(MODULE, `Found newer remote data (${remoteStatus.timestamp} > ${localTs}), downloading...`);
-            const result = await this.download(chatId);
+            const result = await this.download(chatId, undefined, localSnapshot);
             if (result === 'success') {
                 notificationService.success('已自动同步云端数据', 'Engram', { timeOut: 3000 });
             }
@@ -365,6 +374,7 @@ class SyncService {
      * @returns 'downloaded' | 'uploaded' | 'synced' | 'error' | 'ignored'
      */
     public async autoSync(chatId: string): Promise<string> {
+        const localSnapshot = await exportChatData(getDbForChat(chatId));
         const remoteStatus = await this.getRemoteStatus(chatId);
 
         // 1. 远程无数据 -> 忽略
@@ -374,9 +384,7 @@ class SyncService {
         if (remoteStatus.requiresConfirmation) {return 'legacy_unverified';}
 
         // 2. 检查本地时间
-        const db = await getDbForChat(chatId);
-        const localMeta = await db.meta.get('lastModified');
-        const localTs = (localMeta?.value as number) || 0;
+        const localTs = Number(localSnapshot.meta.lastModified) || 0;
 
         // 如果是本机刚上传的，忽略 (防回环)
         // 旧逻辑：通过 deviceId 检查
@@ -387,8 +395,8 @@ class SyncService {
         // 3. 比较
         if (remoteStatus.timestamp > localTs) {
             Logger.info(MODULE, `Remote is newer (${remoteStatus.timestamp} > ${localTs}), downloading...`);
-            const result = await this.download(chatId);
-            return result === 'success' ? 'downloaded' : 'error';
+            const result = await this.download(chatId, undefined, localSnapshot);
+            return result === 'success' ? 'downloaded' : result === 'conflict' || result === 'synced' ? result : 'error';
         }
             // 本地更新，等待 debounce 上传
             return 'synced';

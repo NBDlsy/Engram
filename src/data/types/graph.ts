@@ -76,6 +76,12 @@ export interface EventNode {
         end_index: number;
     };
 
+    /** 可选提取来源，旧记录无需迁移。相同输入的重试复用已有事件。 */
+    source?: {
+        kind: 'chat' | 'import';
+        fingerprint: string;
+    };
+
 
     /**
      * 是否锁定 (阻止自动归档/精简)

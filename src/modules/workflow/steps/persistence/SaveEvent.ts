@@ -1,5 +1,6 @@
 import { Logger } from '@/core/logger';
 import type { EventNode } from '@/data/types/graph';
+import { getEventSource } from '@/data/EventIdentity';
 import { MacroService, getCurrentChatId, hideMessageRange } from '@/integrations/tavern';
 import { useMemoryStore } from '@/state/memoryStore';
 import { notificationService } from '@/ui/services/NotificationService';
@@ -15,7 +16,7 @@ export class SaveEvent implements IStep {
         context.chatId ??= getCurrentChatId();
         WorkflowEngine.assertActive(context);
         const content = context.output || context.cleanedContent;
-        if (!content) {
+        if (!content && !Array.isArray(context.parsedData?.events)) {
             throw new Error('SaveEvent: 无内容可保存');
         }
 
@@ -107,10 +108,16 @@ export class SaveEvent implements IStep {
             });
         }
         const isImport = context.input?.isImport === true;
+        const sourceText = isImport ? context.input.text || context.input.chatHistory : context.input.chatHistory;
+        const source = typeof sourceText === 'string' && sourceText.trim()
+            ? getEventSource(isImport ? 'import' : 'chat', range, sourceText)
+            : undefined;
         const savedEvents = await store.saveEvents(preparedEvents, {
             chatId: context.chatId ?? undefined,
             lastSummarizedFloor: range[1] > 0 && !isImport ? range[1] : undefined,
             assertActive: () => WorkflowEngine.assertActive(context),
+            source,
+            onCommitted: count => { context.metadata.insertedEventCount = count; },
         });
         context.output = savedEvents;
         WorkflowEngine.assertActive(context);
@@ -137,7 +144,12 @@ export class SaveEvent implements IStep {
             });
         }
 
-        Logger.success('SaveEvent', `已保存 ${savedEvents.length} 个事件`);
-        notificationService.success(`已保存 ${savedEvents.length} 个事件`, 'Engram');
+        const insertedCount = context.metadata.insertedEventCount ?? savedEvents.length;
+        Logger.success('SaveEvent', `新增 ${insertedCount} 个事件，复用 ${savedEvents.length - insertedCount} 个已有事件`);
+        if (insertedCount > 0) {
+            notificationService.success(`已保存 ${insertedCount} 个事件`, 'Engram');
+        } else {
+            notificationService.info('已跳过重复摘要，保留已有记忆', 'Engram');
+        }
     }
 }

@@ -139,6 +139,7 @@ export const MemoryStream: React.FC<MemoryStreamProps> = ({ initialTab }) => {
                         onSave={ms.handleBatchSave}
                         onRefresh={() => { ms.loadEvents(); ms.loadEntities(); }}
                         onBatchDelete={ms.handleBatchDelete}
+                        onSelectDuplicates={ms.handleSelectDuplicates}
                         onImportClick={ms.handleOpenImportModal}
                         onReembed={ms.handleReembedAll}
                         onSortToggle={() => ms.setSortOrder(ms.sortOrder === 'asc' ? 'desc' : 'asc')}

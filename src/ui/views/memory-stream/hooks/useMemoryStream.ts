@@ -1,5 +1,6 @@
 import { SettingsManager } from '@/config/settings';
 import type { EntityNode, EventNode } from '@/data/types/graph';
+import { findDuplicateEventIds } from '@/data/EventIdentity';
 import { embeddingService } from '@/modules/rag/embedding/EmbeddingService';
 import { brainRecallCache } from '@/modules/rag/retrieval/BrainRecallCache';
 import { getCurrentDb, useMemoryStore } from '@/state/memoryStore';
@@ -348,6 +349,31 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
         }
     }, [checkedIds, viewTab, store.deleteEntities, store.deleteEvents]);
 
+    const handleSelectDuplicates = useCallback(async () => {
+        if (hasChanges) {
+            notificationService.info('请先保存编辑内容，再检查重复摘要', 'MemoryStream');
+            return;
+        }
+        const db = getCurrentDb();
+        if (!db) {return;}
+        try {
+            const allEvents = await db.events.toArray();
+            if (getCurrentDb()?.name !== db.name) {return;}
+            const duplicates = findDuplicateEventIds(allEvents);
+            setEvents(allEvents);
+            setSearchQuery('');
+            setDebouncedSearchQuery('');
+            setShowActiveOnly(false);
+            setCheckedIds(new Set(duplicates));
+            setShowMobileActions(false);
+            notificationService.info(duplicates.length > 0
+                ? `已选中 ${duplicates.length} 条重复副本，请核对后使用批量删除。锁定记录已保留。`
+                : '未发现来源楼层和内容相同的重复摘要', 'MemoryStream');
+        } catch (error) {
+            notificationService.error('检查重复摘要失败: ' + String(error), 'MemoryStream');
+        }
+    }, [hasChanges]);
+
     const handleReembedAll = useCallback(async () => {
         const apiSettings = SettingsManager.get('apiSettings');
         const vectorConfig = apiSettings?.vectorConfig;
@@ -505,6 +531,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
         handleToggleEventLock,
         handleToggleEventArchive,
         handleBatchSave, handleDelete, handleBatchDelete,
+        handleSelectDuplicates,
         handleReembedAll, handleOpenImportModal, handleImportExecute,
         handleCreateEvent, handleCreateEntity,
         loadEvents, loadEntities,

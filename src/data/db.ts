@@ -117,21 +117,30 @@ export interface ChatDataDump {
  * 导出数据库所有数据
  */
 export async function exportChatData(db: ChatDatabase): Promise<ChatDataDump> {
-    const events = await db.events.toArray();
-    const entities = await db.entities.toArray();
-    const metaArr = await db.meta.toArray();
-    const meta = metaArr.reduce((acc, cur) => ({ ...acc, [cur.key]: cur.value }), {});
-    
-    // V1.4.6 Optimization: 将 meta 放在最前面，这样 JSON.stringify 出来的字符串中，
-    // 元数据会出现在文件头部。这让 SyncService 的流式正则解析能瞬间命中并切断连接，节省 99% 的带宽喵！
-    return { meta: { ...meta, chatId: db.name.slice('Engram_'.length) }, entities, events };
+    return db.transaction('r', db.events, db.entities, db.meta, async () => {
+        const events = await db.events.toArray();
+        const entities = await db.entities.toArray();
+        const metaArr = await db.meta.toArray();
+        const meta = Object.fromEntries(metaArr.map(({ key, value }) => [key, value]));
+
+        // 元数据保持在文件头部，兼容同步状态的流式读取。
+        return { meta: { ...meta, chatId: db.name.slice('Engram_'.length) }, entities, events };
+    });
+}
+
+export class SyncConflictError extends Error {
+    constructor() { super('下载期间本地记忆发生变化，已保留本地数据'); }
 }
 
 /**
  * 导入数据到数据库（覆盖）
  */
-export async function importChatData(db: ChatDatabase, data: ChatDataDump): Promise<void> {
+export async function importChatData(db: ChatDatabase, data: ChatDataDump, expectedLocal?: ChatDataDump): Promise<void> {
     await db.transaction('rw', db.events, db.entities, db.meta, async () => {
+        // 与覆盖使用同一事务，也能识别尚未更新 lastModified 的写入及其他标签页的编辑。
+        if (expectedLocal && JSON.stringify(await exportChatData(db)) !== JSON.stringify(expectedLocal)) {
+            throw new SyncConflictError();
+        }
         // 清空
         await db.events.clear();
         await db.entities.clear();

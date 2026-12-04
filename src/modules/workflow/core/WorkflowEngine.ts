@@ -97,6 +97,7 @@ export class WorkflowEngine {
 
         // 1. 初始化完整 Context
         const context: JobContext = {
+            ...initialContext,
             chatId: initialContext.chatId === undefined ? getCurrentChatId() : initialContext.chatId,
             config: initialContext.config || {},
             id: initialContext.id || generateShortUUID('wf_'),

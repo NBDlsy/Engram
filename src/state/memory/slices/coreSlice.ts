@@ -96,6 +96,7 @@ export const createCoreSlice: StateCreator<any, [], [], CoreState> = (set, get) 
         if (chatId !== get().currentChatId) {
             console.debug(`[MemoryStore] Switching to chat: ${chatId}`);
             const state = await chatManager.getState(chatId);
+            await chatManager.saveCharacterName(chatId);
             if (getCurrentChatId() !== chatId) {return null;}
             set({
                 currentChatId: chatId,

@@ -196,10 +196,14 @@ export class BatchEngine {
             }
 
             // 执行成功收尾
-            if (!this.stopSignal) {
+            if (!this.checkStopSignal()) {
                 // 标记所有未出错的任务为 done
                 this.queue.tasks.forEach(task => {
-                    if (task.status !== 'error') {task.status = 'done';}
+                    if (task.status !== 'error' && task.status !== 'skipped') {task.status = 'done';}
+                });
+            } else {
+                this.queue.tasks.forEach(task => {
+                    if (task.status !== 'error' && task.status !== 'done') {task.status = 'skipped';}
                 });
             }
         } catch (error) {

@@ -30,6 +30,7 @@ const server = createServer((req, res) => {
         const delayed = url.searchParams.has('delayed');
         const nested = url.searchParams.has('nested');
         const stalled = url.searchParams.has('stalled');
+        const memory = url.searchParams.has('memory');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(`<!doctype html><html><head><link rel="stylesheet" href="${assetBase + manifest.css}"></head><body>
             <div id="host-ui">${delayed ? '' : hostMarkup(nested)}</div>
@@ -40,8 +41,8 @@ const server = createServer((req, res) => {
             addEventListener('unhandledrejection', event => window.__errors.push(event.reason?.stack || String(event.reason)));
             const eventSource = { on(){}, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
-                chat: [], characters: [], characterId: null, chatId: null, name1: 'User', name2: 'Character',
-                extensionSettings: {}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                chat: [], characters: [], characterId: null, chatId: ${memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
+                extensionSettings: ${memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
@@ -111,7 +112,7 @@ try {
         socket.send(JSON.stringify({ id, method, params }));
     });
     const evaluate = async expression => {
-        const { result, exceptionDetails } = await call('Runtime.evaluate', { expression, returnByValue: true });
+        const { result, exceptionDetails } = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
         if (exceptionDetails) {throw new Error(exceptionDetails.exception?.description || exceptionDetails.text);}
         return result.value;
     };
@@ -128,6 +129,7 @@ try {
     };
     await call('Runtime.enable');
     await call('Page.enable');
+    await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     const scenarios = [
         { name: '宿主界面已就绪', query: '' },
         { name: '宿主界面延迟出现', query: '?delayed=1' },
@@ -135,6 +137,7 @@ try {
         { name: '世界书请求持续等待', query: '?stalled=1' },
         { name: '延迟界面与世界书等待同时发生', query: '?delayed=1&stalled=1' },
         { name: '宿主界面重绘', query: '', redraw: true },
+        { name: '列表选中重复并批量删除', query: '?memory=1', memory: true },
     ];
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
@@ -151,11 +154,53 @@ try {
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
+            if (scenario.memory) {
+                await waitFor("document.querySelector('button[title^=\"选中来源楼层\"]')?.disabled === false");
+                await evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_browser-dedup');
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction('events', 'readwrite');
+                        const table = tx.objectStore('events');
+                        const base = {
+                            summary: '购物:\\nAlice 买了苹果', level: 0, significance_score: 0.5,
+                            is_archived: false, is_embedded: false,
+                            source_range: { start_index: 1, end_index: 10 },
+                            structured_kv: { event: '购物', time_anchor: '', role: ['Alice'], location: [], logic: [], causality: '' },
+                        };
+                        table.put({ ...base, id: 'keep', timestamp: 1, is_locked: true });
+                        table.put({ ...base, id: 'duplicate', timestamp: 2 });
+                        table.put({ ...base, id: 'different-event', summary: '遇见朋友', timestamp: 3 });
+                        tx.oncomplete = () => { db.close(); resolve(true); };
+                        tx.onerror = () => { db.close(); reject(tx.error); };
+                    };
+                })`);
+                await evaluate(`document.querySelector('button[title^="选中来源楼层"]').click()`);
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.includes('删除 (1)'))`);
+                await evaluate(`window.confirm = () => true; Array.from(document.querySelectorAll('button')).find(button => button.textContent.includes('删除 (1)')).click()`);
+                await waitFor(`!Array.from(document.querySelectorAll('button')).some(button => button.textContent.includes('删除 (1)'))`);
+                const ids = await evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_browser-dedup');
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const read = db.transaction('events').objectStore('events').getAllKeys();
+                        read.onsuccess = () => { db.close(); resolve(read.result); };
+                        read.onerror = () => { db.close(); reject(read.error); };
+                    };
+                })`);
+                assert.deepEqual(ids.sort(), ['different-event', 'keep']);
+                assert.deepEqual(await evaluate('window.__errors'), []);
+            }
             console.log(`PASS ${scenario.name}`);
         } catch (error) {
             failures++;
             console.error(`FAIL ${scenario.name}: ${error.message}`);
             console.error(await evaluate('JSON.stringify(window.__errors)').catch(() => '无法读取浏览器错误'));
+            if (scenario.memory) {
+                console.error(await evaluate('document.body.innerText').catch(() => '无法读取列表状态'));
+            }
         }
     }
     assert.equal(failures, 0, `${failures} 个浏览器场景失败`);

@@ -64,6 +64,11 @@ export const SyncSection: React.FC = () => {
                     setSyncMessage('旧备份缺少聊天标识，请点击强制下载核对后恢复');
                     break;
                 }
+                case 'conflict': {
+                    setSyncStatus('error');
+                    setSyncMessage('同步期间本地记忆已更新，已保留本地数据');
+                    break;
+                }
                 case 'error':
                 default: {
                     setSyncStatus('error');
@@ -72,7 +77,7 @@ export const SyncSection: React.FC = () => {
                 }
             }
 
-            if (result !== 'error' && result !== 'legacy_unverified') {
+            if (result !== 'error' && result !== 'legacy_unverified' && result !== 'conflict') {
                 setTimeout(() => {
                     setSyncStatus('idle');
                     setSyncMessage('');
@@ -205,6 +210,11 @@ export const SyncSection: React.FC = () => {
                             if (result === 'cancelled') {
                                 setSyncStatus('idle');
                                 setSyncMessage('已取消恢复');
+                                return;
+                            }
+                            if (result === 'conflict') {
+                                setSyncStatus('error');
+                                setSyncMessage('下载期间本地记忆已更新，已保留本地数据');
                                 return;
                             }
 

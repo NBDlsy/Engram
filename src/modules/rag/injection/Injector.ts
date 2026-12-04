@@ -259,8 +259,10 @@ class Injector {
                         // 设置用户输入到宏缓存
                         MacroService.setUserInput(userInput);
                         await MacroService.refreshCache();
+                        if (getCurrentChatId() !== chatId) {return;}
 
                         preprocessResult = await preprocessor.process(userInput);
+                        if (getCurrentChatId() !== chatId) {return;}
 
                         if (preprocessResult.success && preprocessResult.output) {
                             Logger.success(LogModule.RAG_INJECT, '预处理完成', {
@@ -291,7 +293,8 @@ class Injector {
                 }
 
                 // 2. RAG 召回 (如果启用)
-                if (recallConfig.enabled) {
+                if (getCurrentChatId() !== chatId) {return;}
+                if (shouldTriggerRecall) {
                     try {
                         let ragHandled = false;
 
@@ -303,6 +306,7 @@ class Injector {
                                 });
 
                                 const agenticResult = await retriever.agenticSearch(preprocessResult.agenticRecalls);
+                                if (getCurrentChatId() !== chatId) {return;}
 
                                 if (agenticResult.nodes.length > 0) {
                                     Logger.success(LogModule.RAG_INJECT, 'Agentic RAG 召回完成', {
@@ -327,6 +331,7 @@ class Injector {
                                 userInput,
                                 queries.length > 0 ? queries : undefined
                             );
+                            if (getCurrentChatId() !== chatId) {return;}
 
                             if (recallResult.nodes.length > 0 || (recallResult.recalledEntities && recallResult.recalledEntities.length > 0)) {
                                 Logger.success(LogModule.RAG_INJECT, '召回完成', {
@@ -345,6 +350,7 @@ class Injector {
                 }
 
                 // 3. 更新用户消息 (如果内容发生了变化)
+                if (getCurrentChatId() !== chatId) {return;}
                 // 2.5 最终清洗 (确保所有标签都被移除)
                 // 强制对最终结果进行一次清洗，确保组合后的内容不包含 <think> 等标签
                 finalOutput = regexProcessor.process(finalOutput, 'output');

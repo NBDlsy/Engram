@@ -18,6 +18,7 @@ export interface STContext {
     name1: string; // 用户名
     name2: string; // 角色名
     characterId: number;
+    groupId?: string | number | null;
     chatId: string;
     // 事件系统
     eventSource?: {
