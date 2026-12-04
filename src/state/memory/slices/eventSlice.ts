@@ -1,6 +1,6 @@
 import { generateShortUUID } from '@/core/utils';
 import { chatManager } from '@/data/ChatManager';
-import { getDbForChat } from '@/data/db';
+import { exportChatData, getDbForChat } from '@/data/db';
 import { getEventContentKey } from '@/data/EventIdentity';
 import type { EventNode } from '@/data/types/graph';
 import { getCurrentChatId, WorldInfoService } from '@/integrations/tavern';
@@ -147,12 +147,7 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
         if (!destDb) {throw new Error('[MemoryStore] No current chat context to import into');}
 
         const Dexie = (await import('dexie')).default;
-        const sourceDb = new Dexie(sourceDbName);
-        sourceDb.version(3).stores({
-            entities: 'id, name, last_updated_at',
-            events: 'id, timestamp, level, is_archived, [source_range.start_index+source_range.end_index]',
-            meta: 'key'
-        });
+        const sourceDb = new Dexie(sourceDbName, { autoOpen: false });
 
         try {
             if (!(await Dexie.exists(sourceDbName))) {
@@ -160,11 +155,12 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
             }
             await sourceDb.open();
 
-            const allEvents = await sourceDb.table('events').toArray();
-            const allEntities = await sourceDb.table('entities').toArray();
+            const { events: allEvents, entities: allEntities } = await exportChatData(sourceDb);
 
-            if (allEvents.length > 0) {await destDb.events.bulkPut(allEvents);}
-            if (allEntities.length > 0) {await destDb.entities.bulkPut(allEntities);}
+            await destDb.transaction('rw', destDb.events, destDb.entities, async () => {
+                if (allEvents.length > 0) {await destDb.events.bulkPut(allEvents);}
+                if (allEntities.length > 0) {await destDb.entities.bulkPut(allEntities);}
+            });
 
             return { entities: allEntities.length, events: allEvents.length };
         } finally {

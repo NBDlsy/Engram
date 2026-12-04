@@ -20,6 +20,7 @@ export interface ChatMeta {
 
 import { Logger } from '../core/logger';
 import { syncService } from './sync/SyncService';
+import { getSyncFileName } from './sync/SyncFile';
 
 const MODULE = 'Database';
 
@@ -139,17 +140,32 @@ export interface ChatDataDump {
 /**
  * 导出数据库所有数据
  */
-export async function exportChatData(db: ChatDatabase): Promise<ChatDataDump> {
-    return db.transaction('r', db.events, db.entities, db.meta, async () => {
-        const events = await db.events.toArray();
-        const entities = await db.entities.toArray();
-        const metaArr = await db.meta.toArray();
+export async function exportChatData(db: Dexie): Promise<ChatDataDump> {
+    const eventsTable = db.table<EventNode, string>('events');
+    const entitiesTable = db.table<EntityNode, string>('entities');
+    const metaTable = db.table<ChatMeta, string>('meta');
+    return db.transaction('r', eventsTable, entitiesTable, metaTable, async () => {
+        const events = await eventsTable.toArray();
+        const entities = await entitiesTable.toArray();
+        const metaArr = await metaTable.toArray();
         // 本机上传确认不进入远端文件，也不参与内容快照比较。
         const meta = Object.fromEntries(metaArr.filter(({ key }) => key !== '_sync').map(({ key, value }) => [key, value]));
 
         // 元数据保持在文件头部，兼容同步状态的流式读取。
         return { meta: { ...meta, chatId: db.name.slice('Engram_'.length) }, entities, events };
     });
+}
+
+/** 只打开已有数据库，不创建、升级数据库，也不关闭当前聊天使用的连接。 */
+export async function exportStoredChatData(chatId: string): Promise<ChatDataDump> {
+    if (!chatId) {throw new Error('请选择要导出的聊天数据库');}
+    const db = new Dexie(`Engram_${chatId}`, { autoOpen: false });
+    try {
+        await db.open();
+        return await exportChatData(db);
+    } finally {
+        db.close();
+    }
 }
 
 export class SyncConflictError extends Error {
@@ -159,25 +175,83 @@ export class SyncConflictError extends Error {
 /**
  * 导入数据到数据库（覆盖）
  */
-export async function importChatData(db: ChatDatabase, data: ChatDataDump, expectedLocal?: ChatDataDump): Promise<void> {
-    await db.transaction('rw', db.events, db.entities, db.meta, async () => {
+export async function importChatData(db: Dexie, data: ChatDataDump, expectedLocal?: ChatDataDump): Promise<void> {
+    const eventsTable = db.table<EventNode, string>('events');
+    const entitiesTable = db.table<EntityNode, string>('entities');
+    const metaTable = db.table<ChatMeta, string>('meta');
+    await db.transaction('rw', eventsTable, entitiesTable, metaTable, async () => {
         // 与覆盖使用同一事务，也能识别尚未更新 lastModified 的写入及其他标签页的编辑。
         if (expectedLocal && JSON.stringify(await exportChatData(db)) !== JSON.stringify(expectedLocal)) {
             throw new SyncConflictError();
         }
         // 清空
-        await db.events.clear();
-        await db.entities.clear();
-        await db.meta.clear();
+        await eventsTable.clear();
+        await entitiesTable.clear();
+        await metaTable.clear();
 
         // 批量添加
-        await db.events.bulkAdd(data.events);
-        await db.entities.bulkAdd(data.entities);
+        await eventsTable.bulkAdd(data.events);
+        await entitiesTable.bulkAdd(data.entities);
 
         // 转换 meta 因为它是一个 KV 表
         const metaEntries = Object.entries(data.meta || {}).filter(([key]) => key !== '_sync').map(([key, value]) => ({ key, value }));
-        await db.meta.bulkAdd(metaEntries);
+        await metaTable.bulkAdd(metaEntries);
     });
+}
+
+/** 原生 open 的创建事件用于原子占用名称，已有库不升级、不写入。 */
+function reserveImportDatabase(name: string): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+        let created = false;
+        const request = indexedDB.open(name);
+        request.onupgradeneeded = () => {created = true;};
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+            request.result.close();
+            resolve(created);
+        };
+    });
+}
+
+/** 恢复到独立的本地库；名称已占用时另存副本，不覆盖已有聊天。 */
+export async function importStoredChatData(data: ChatDataDump, sourceChatId: string): Promise<string> {
+    if (!sourceChatId) {throw new Error('导入数据库缺少名称');}
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const chatId = attempt === 0 ? sourceChatId : `${sourceChatId}__import_${generateShortUUID('', 12)}`;
+        const name = `Engram_${chatId}`;
+        const restore = async () => {
+            if (!await reserveImportDatabase(name)) {return null;}
+            // 沿用现有 schema；实际数据用独立连接写入，不触发自动上传。
+            const schemaDb = new ChatDatabase(chatId);
+            const db = new Dexie(name, { autoOpen: false });
+            try {
+                await schemaDb.open();
+                schemaDb.close();
+                await db.open();
+                const meta = {
+                    ...data.meta, chatId, lastModified: Date.now(), syncRevision: generateShortUUID('sync_', 20),
+                    ...(data.meta.scope_state ? { scope_state: { ...data.meta.scope_state, chatId } } : {}),
+                };
+                // 其他标签页在占名后写入了数据时，保留该库并改用另一个副本名。
+                await importChatData(db, { ...data, meta }, { meta: { chatId }, entities: [], events: [] });
+                return chatId;
+            } catch (error) {
+                if (error instanceof SyncConflictError) {return null;}
+                schemaDb.close();
+                db.close();
+                await Dexie.delete(name);
+                throw error;
+            } finally {
+                schemaDb.close();
+                db.close();
+            }
+        };
+        const restored = typeof navigator !== 'undefined' && navigator.locks
+            ? await navigator.locks.request(`engram-sync:${getSyncFileName(chatId)}`, restore)
+            : await restore();
+        if (restored) {return restored;}
+    }
+    throw new Error('无法分配导入数据库名称，请重试');
 }
 
 /** 数据库实例缓存 */

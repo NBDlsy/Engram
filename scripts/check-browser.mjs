@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { strFromU8, unzipSync } from 'fflate';
 
 // 用独立浏览器配置加载实际发布文件，不连接用户会话或真实酒馆接口。
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -47,6 +48,7 @@ const server = createServer((req, res) => {
         const stalled = url.searchParams.has('stalled');
         const memory = url.searchParams.has('memory');
         const sync = url.searchParams.has('sync');
+        const databaseExport = url.searchParams.has('export');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
         const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
         const styleFile = url.searchParams.has('legacy') ? 'dist/style.css' : manifest.css;
@@ -60,8 +62,8 @@ const server = createServer((req, res) => {
             addEventListener('unhandledrejection', event => window.__errors.push(event.reason?.stack || String(event.reason)));
             const eventSource = { on(){}, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
-                chat: [], characters: [], characterId: null, chatId: ${sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${sync ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: true, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                chat: [], characters: [], characterId: null, chatId: ${sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
+                extensionSettings: ${sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
@@ -110,6 +112,8 @@ const server = createServer((req, res) => {
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const profile = mkdtempSync(join(tmpdir(), 'engram-browser-'));
+const downloadDirectory = mkdtempSync(join(tmpdir(), 'engram-export-'));
+const downloads = [];
 let browser;
 let socket;
 const pending = new Map();
@@ -137,6 +141,7 @@ try {
     });
     socket.onmessage = event => {
         const data = JSON.parse(event.data);
+        if (data.method === 'Browser.downloadWillBegin') {downloads.push(data.params);}
         const request = pending.get(data.id);
         if (!request) {return;}
         pending.delete(data.id);
@@ -169,6 +174,7 @@ try {
     };
     await call('Runtime.enable');
     await call('Page.enable');
+    await call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDirectory, eventsEnabled: true });
     await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     const scenarios = [
         { name: '宿主界面已就绪', query: '' },
@@ -184,6 +190,8 @@ try {
         { name: '旧清单固定入口转发到新版本', query: '?memory=1&legacy=1', memory: true },
         { name: '同步设置、立即同步去重与失败恢复', query: '?sync=1', sync: true },
         { name: '窄屏同步设置与手动上传', query: '?sync=1', sync: true, mobile: true },
+        { name: '数据库单库、批量文件导入导出与错误预览', query: '?export=1', databaseExport: true },
+        { name: '窄屏数据库勾选、全选与文件导入导出', query: '?export=1', databaseExport: true, mobile: true },
     ];
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
@@ -210,6 +218,148 @@ try {
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
+            if (scenario.databaseExport) {
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '数据管理')`);
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据管理').click()`);
+                const currentId = `browser-export-${run}`;
+                const historicalId = `browser-export-${run}-中文/历史`;
+                const emptyId = `browser-export-${run}-空库`;
+                await evaluate(`Promise.all(${JSON.stringify([currentId, historicalId, emptyId])}.map(chatId => new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_' + chatId, 30);
+                    request.onerror = () => reject(request.error);
+                    request.onupgradeneeded = () => {
+                        const db = request.result;
+                        const events = db.createObjectStore('events', { keyPath: 'id' });
+                        for (const key of ['timestamp', 'significance_score', 'level', 'is_archived', 'is_embedded']) {events.createIndex(key, key);}
+                        const entities = db.createObjectStore('entities', { keyPath: 'id' });
+                        for (const key of ['type', 'name', 'is_archived']) {entities.createIndex(key, key);}
+                        entities.createIndex('aliases', 'aliases', { multiEntry: true });
+                        db.createObjectStore('meta', { keyPath: 'key' });
+                    };
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction(['events', 'entities', 'meta'], 'readwrite');
+                        if (chatId !== ${JSON.stringify(emptyId)}) {
+                            tx.objectStore('events').put({
+                                id: 'event', summary: '完整记忆与向量', timestamp: 1, level: 0,
+                                is_archived: true, is_embedded: true, embedding: [0.1, -0.2],
+                                significance_score: 0.5, source_range: { start_index: 1, end_index: 10 },
+                                structured_kv: { event: '测试', time_anchor: '', role: [], location: [], logic: [], causality: '' },
+                            });
+                            tx.objectStore('entities').put({ id: 'entity', name: '中文角色', type: 'char', aliases: [], description: '资料', profile: {}, last_updated_at: 1, embedding: [0.3] });
+                        }
+                        tx.objectStore('meta').put({ key: 'scope_state', value: { chatId, last_summarized_floor: 10 } });
+                        tx.objectStore('meta').put({ key: '_sync', value: { lastSyncedAt: 1000 } });
+                        tx.oncomplete = () => { db.close(); resolve(true); };
+                        tx.onerror = () => { db.close(); reject(tx.error); };
+                    };
+                })))`);
+                await evaluate(`document.querySelector('button[title="刷新列表"]').click()`);
+                const singleSelector = `[aria-label=${JSON.stringify('导出数据库 ' + currentId)}]`;
+                await waitFor(`document.querySelector(${JSON.stringify(singleSelector)})?.disabled === false`);
+                const clickVisibleButton = async selector => {
+                    const point = await evaluate(`(() => {
+                        const element = document.querySelector(${JSON.stringify(selector)});
+                        element.scrollIntoView({ block: 'center' });
+                        const rect = element.getBoundingClientRect();
+                        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, left: rect.left, right: rect.right, visible: element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)) };
+                    })()`);
+                    assert.ok(point.left >= -1 && point.right <= (scenario.mobile ? 390 : 1280) + 1 && point.visible, '操作按钮必须在可视区域且可以点击');
+                    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+                    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+                };
+                const downloadFile = async selector => {
+                    const count = downloads.length;
+                    await clickVisibleButton(selector);
+                    for (let attempt = 0; attempt < 50; attempt++) {
+                        const download = downloads[count];
+                        if (download && existsSync(join(downloadDirectory, download.suggestedFilename))) {
+                            return { name: download.suggestedFilename, data: readFileSync(join(downloadDirectory, download.suggestedFilename)) };
+                        }
+                        await pause(100);
+                    }
+                    throw new Error('导出文件未完成下载');
+                };
+                const single = await downloadFile(singleSelector);
+                assert.ok(single.name.endsWith('.json'));
+                const dump = JSON.parse(single.data.toString('utf8'));
+                assert.equal(dump.meta.chatId, currentId);
+                assert.equal(dump.meta.scope_state.last_summarized_floor, 10);
+                assert.equal(dump.meta._sync, undefined);
+                assert.deepEqual(dump.events[0].embedding, [0.1, -0.2]);
+                assert.deepEqual(dump.entities[0].embedding, [0.3]);
+                await evaluate(`${JSON.stringify([currentId, historicalId])}.forEach(chatId => document.querySelector('[aria-label=' + JSON.stringify('选择数据库 ' + chatId) + ']').click())`);
+                await waitFor(`document.querySelector('[aria-label="批量导出选中数据库"]').disabled === false`);
+                const batch = await downloadFile('[aria-label="批量导出选中数据库"]');
+                assert.ok(batch.name.endsWith('.zip'));
+                const entries = Object.values(unzipSync(batch.data)).map(bytes => JSON.parse(strFromU8(bytes)));
+                assert.deepEqual(entries.map(data => data.meta.chatId).sort(), [currentId, historicalId].sort(), 'ZIP 只能包含选中的库');
+                assert.ok(entries.every(data => data.events[0].summary === '完整记忆与向量'));
+                await evaluate(`document.querySelector('[aria-label="全选数据库"]').click()`);
+                const total = await evaluate(`document.querySelectorAll('[aria-label^="选择数据库 "]').length`);
+                await waitFor(`document.querySelector('[aria-label="批量导出选中数据库"]').textContent.includes('（${total}）')`);
+                await evaluate(`document.querySelector('[aria-label="全选数据库"]').click()`);
+                await waitFor(`document.querySelector('[aria-label="批量导出选中数据库"]').disabled === true`);
+                const databaseNames = () => evaluate(`indexedDB.databases().then(dbs => dbs.map(db => db.name).sort())`);
+                const readDatabase = chatId => evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_' + ${JSON.stringify(chatId)});
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction(['events', 'entities', 'meta'], 'readonly');
+                        const data = {};
+                        for (const table of ['events', 'entities', 'meta']) {
+                            const read = tx.objectStore(table).getAll();
+                            read.onsuccess = () => { data[table] = read.result; };
+                        }
+                        tx.oncomplete = () => { db.close(); resolve(data); };
+                        tx.onerror = () => { db.close(); reject(tx.error); };
+                    };
+                })`);
+                const sourceBefore = await readDatabase(currentId);
+                const selectFiles = async (selector, paths) => {
+                    const { root: documentRoot } = await call('DOM.getDocument');
+                    const { nodeId } = await call('DOM.querySelector', { nodeId: documentRoot.nodeId, selector });
+                    await call('DOM.setFileInputFiles', { nodeId, files: paths });
+                    await waitFor(`!!document.querySelector('[aria-label="确认导入数据库"]')`);
+                };
+                const singlePath = join(downloadDirectory, single.name);
+                const namesBefore = await databaseNames();
+                await selectFiles('[aria-label="单库 JSON 导入文件"]', [singlePath]);
+                assert.deepEqual(await databaseNames(), namesBefore, '导入预览不得写入数据库');
+                assert.ok(await evaluate(`document.body.innerText.includes('已有同名库，将另存副本')`));
+                await clickVisibleButton('[aria-label="确认导入数据库"]');
+                await waitFor(`!document.querySelector('[aria-label="确认导入数据库"]') && document.body.innerText.includes('已导入 1 个数据库，失败 0 项')`);
+                const added = (await databaseNames()).filter(name => !namesBefore.includes(name));
+                assert.equal(added.length, 1);
+                assert.ok(added[0].startsWith(`Engram_${currentId}__import_`));
+                const restored = await readDatabase(added[0].slice('Engram_'.length));
+                assert.deepEqual(restored.events, dump.events);
+                assert.deepEqual(restored.entities, dump.entities);
+                assert.equal(restored.meta.find(row => row.key === 'scope_state').value.chatId, added[0].slice('Engram_'.length));
+                assert.equal(restored.meta.some(row => row.key === '_sync'), false);
+                assert.deepEqual(await readDatabase(currentId), sourceBefore, '同名导入不得改动原库');
+
+                await selectFiles('[aria-label="批量数据库导入文件"]', [join(downloadDirectory, batch.name)]);
+                assert.equal(await evaluate(`document.querySelectorAll('[aria-label^="选择导入数据库 "]').length`), 2);
+                await evaluate(`document.querySelector('[aria-label="全选导入数据库"]').click()`);
+                assert.equal(await evaluate(`document.querySelector('[aria-label="确认导入数据库"]').disabled`), true);
+                await evaluate(`document.querySelector('[aria-label="全选导入数据库"]').click()`);
+                const beforeBatch = await databaseNames();
+                await clickVisibleButton('[aria-label="确认导入数据库"]');
+                await waitFor(`!document.querySelector('[aria-label="确认导入数据库"]') && document.body.innerText.includes('已导入 2 个数据库，失败 0 项')`);
+                assert.equal((await databaseNames()).length, beforeBatch.length + 2);
+
+                const invalidPath = join(downloadDirectory, `invalid-${run}.json`);
+                writeFileSync(invalidPath, '{invalid JSON', 'utf8');
+                await selectFiles('[aria-label="批量数据库导入文件"]', [singlePath, invalidPath]);
+                assert.ok(await evaluate(`document.body.innerText.includes('校验失败 1 项')`));
+                await clickVisibleButton('[aria-label="确认导入数据库"]');
+                await waitFor(`!document.querySelector('[aria-label="确认导入数据库"]') && document.body.innerText.includes('已导入 1 个数据库，失败 1 项')`);
+                assert.ok(await evaluate(`document.body.innerText.includes('invalid-${run}.json')`));
+                assert.deepEqual(await readDatabase(currentId), sourceBefore);
+                assert.deepEqual(await evaluate('window.__errors'), [], '导入导出操作不得产生未处理异常');
+            }
             if (scenario.sync) {
                 await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '数据管理')`);
                 await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据管理').click()`);

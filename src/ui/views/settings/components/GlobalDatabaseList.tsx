@@ -1,12 +1,24 @@
-import React, { useEffect, useState } from 'react';
-import { Database, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Database, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
 import type { DatabaseStats } from '@/data/db';
 import { listAllChatIds, getDatabaseStats, deleteDatabase } from '@/data/db';
 import { getCurrentChatId } from '@/integrations/tavern';
+import { createDatabaseJsonExport, createDatabasesZipExport } from '@/data/DatabaseExport';
+import { notificationService } from '@/ui/services/NotificationService';
+import { importPreparedDatabases, prepareDatabaseImports } from '@/data/DatabaseImport';
+import type { DatabaseImportError, PreparedDatabaseImport } from '@/data/DatabaseImport';
+import { DatabaseImportModal } from './DatabaseImportModal';
 
 export const GlobalDatabaseList: React.FC = () => {
     const [dbs, setDbs] = useState<DatabaseStats[]>([]);
     const [loading, setLoading] = useState(false);
+    const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [operationProgress, setOperationProgress] = useState<string | null>(null);
+    const [importPreview, setImportPreview] = useState<{ entries: PreparedDatabaseImport[]; errors: DatabaseImportError[] } | null>(null);
+    const [selectedImports, setSelectedImports] = useState<Set<number>>(new Set());
+    const [importFeedback, setImportFeedback] = useState<{ count: number; errors: DatabaseImportError[] } | null>(null);
+    const singleImportRef = useRef<HTMLInputElement>(null);
+    const batchImportRef = useRef<HTMLInputElement>(null);
     const currentChatId = getCurrentChatId();
 
     const fetchDatabases = async () => {
@@ -19,6 +31,7 @@ export const GlobalDatabaseList: React.FC = () => {
             // 按照更新时间排序 (最近更新的在前面)
             stats.sort((a, b) => b.lastUpdateTime - a.lastUpdateTime);
             setDbs(stats);
+            setSelectedIds(previous => new Set([...previous].filter(id => chatIds.includes(id))));
         } catch (error) {
             console.error('Failed to fetch databases', error);
         } finally {
@@ -29,6 +42,83 @@ export const GlobalDatabaseList: React.FC = () => {
     useEffect(() => {
         fetchDatabases();
     }, []);
+
+    const handleSelect = (chatId: string, checked: boolean) => {
+        setSelectedIds(previous => {
+            const next = new Set(previous);
+            if (checked) {next.add(chatId);} else {next.delete(chatId);}
+            return next;
+        });
+    };
+
+    const handleExport = async (chatIds: string[], batch: boolean) => {
+        if (chatIds.length === 0 || loading) {return;}
+        setLoading(true);
+        setOperationProgress(`正在导出 0/${chatIds.length}`);
+        try {
+            const file = batch
+                ? await createDatabasesZipExport(chatIds, (completed, total) => setOperationProgress(`正在导出 ${completed}/${total}`))
+                : await createDatabaseJsonExport(chatIds[0]);
+            const url = URL.createObjectURL(file.blob);
+            const link = document.createElement('a');
+            try {
+                link.href = url;
+                link.download = file.fileName;
+                document.body.append(link);
+                link.click();
+            } finally {
+                link.remove();
+                // 下载请求异步处理，给浏览器时间读取 Blob 后再释放 URL。
+                setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            }
+            notificationService.success(`已生成 ${chatIds.length} 个数据库的${batch ? ' ZIP 文件' : ' JSON 文件'}，请查看浏览器下载`, '数据库导出');
+        } catch (error) {
+            notificationService.error(`导出失败：${String(error)}。请刷新数据库列表后重试。`, '数据库导出');
+        } finally {
+            setLoading(false);
+            setOperationProgress(null);
+        }
+    };
+
+    const handleImportFiles = async (event: React.ChangeEvent<HTMLInputElement>) => {
+        const files = Array.from(event.target.files || []);
+        event.target.value = '';
+        if (loading || files.length === 0) {return;}
+        setLoading(true);
+        setOperationProgress('正在读取导入文件...');
+        setImportFeedback(null);
+        try {
+            const preview = await prepareDatabaseImports(files);
+            setImportPreview(preview);
+            setSelectedImports(new Set(preview.entries.map((_, index) => index)));
+        } catch (error) {
+            notificationService.error(`读取导入文件失败：${String(error)}`, '数据库导入');
+        } finally {
+            setLoading(false);
+            setOperationProgress(null);
+        }
+    };
+
+    const handleImportExecute = async () => {
+        if (loading || !importPreview || selectedImports.size === 0) {return;}
+        const selected = importPreview.entries.filter((_, index) => selectedImports.has(index));
+        setLoading(true);
+        setOperationProgress(`正在导入 0/${selected.length}`);
+        try {
+            const result = await importPreparedDatabases(selected, (completed, total) => setOperationProgress(`正在导入 ${completed}/${total}`));
+            const errors = [...importPreview.errors, ...result.errors];
+            setImportFeedback({ count: result.imported.length, errors });
+            setImportPreview(null);
+            if (result.imported.length > 0) {notificationService.success(`已导入 ${result.imported.length} 个数据库，可在合并导入中选择`, '数据库导入');}
+            if (errors.length > 0) {notificationService.warning(`${errors.length} 项未导入，请查看错误详情`, '数据库导入');}
+            await fetchDatabases();
+        } catch (error) {
+            notificationService.error(`导入失败：${String(error)}`, '数据库导入');
+        } finally {
+            setLoading(false);
+            setOperationProgress(null);
+        }
+    };
 
     const handleDelete = async (chatId: string) => {
         if (chatId === currentChatId) {
@@ -75,7 +165,7 @@ export const GlobalDatabaseList: React.FC = () => {
 
     return (
         <div className="bg-muted/30 border border-border rounded-lg p-4 space-y-4">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                     <div className="p-2 rounded-lg bg-primary/10 text-primary flex-shrink-0">
                         <Database size={20} />
@@ -83,15 +173,15 @@ export const GlobalDatabaseList: React.FC = () => {
                     <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                             <h4 className="font-medium text-heading truncate">全局数据库管理</h4>
-                            {loading && <span className="text-xs text-primary animate-pulse">处理中...</span>}
+                            {loading && <span className="text-xs text-primary animate-pulse" role="status">{operationProgress || '处理中...'}</span>}
                         </div>
                         <p className="text-sm text-meta line-clamp-2">
-                            查看和清理本地所有聊天的记忆数据库 (管理硬盘空间)
+                            查看、导入、导出和清理本地所有聊天的记忆数据库
                         </p>
                     </div>
                 </div>
                 
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                     <button 
                         onClick={fetchDatabases}
                         disabled={loading}
@@ -110,7 +200,50 @@ export const GlobalDatabaseList: React.FC = () => {
                 </div>
             </div>
 
-            <div className="pl-14">
+            <div className="sm:pl-14 space-y-3">
+                <input ref={singleImportRef} type="file" accept=".json,application/json" hidden aria-label="单库 JSON 导入文件" onChange={handleImportFiles} />
+                <input ref={batchImportRef} type="file" accept=".json,.zip,application/json,application/zip" multiple hidden aria-label="批量数据库导入文件" onChange={handleImportFiles} />
+                <div className="flex flex-wrap items-center gap-2">
+                    <button onClick={() => singleImportRef.current?.click()} disabled={loading} aria-label="导入单库 JSON"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-background border border-border hover:bg-muted transition-colors disabled:opacity-50">
+                        <Upload size={14} />导入 JSON
+                    </button>
+                    <button onClick={() => batchImportRef.current?.click()} disabled={loading} aria-label="批量导入数据库"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-background border border-border hover:bg-muted transition-colors disabled:opacity-50">
+                        <Upload size={14} />批量导入
+                    </button>
+                </div>
+                <p className="text-xs text-muted-foreground">支持单个或多个 JSON，也可导入批量导出的 ZIP。同名库另存副本。</p>
+                {importFeedback && (
+                    <div className="text-xs space-y-1" role="status">
+                        <div>已导入 {importFeedback.count} 个数据库，失败 {importFeedback.errors.length} 项</div>
+                        {importFeedback.errors.map((error, index) => <div key={index} className="text-destructive break-all">{error.fileName}：{error.message}</div>)}
+                    </div>
+                )}
+                <p className="text-xs text-muted-foreground">
+                    单库导出为 JSON；勾选多个库后可批量导出 ZIP，内含每个库的独立 JSON 文件（含向量数据）。
+                </p>
+                <div className="flex flex-wrap items-center gap-3">
+                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <input
+                            type="checkbox"
+                            checked={dbs.length > 0 && selectedIds.size === dbs.length}
+                            disabled={loading || dbs.length === 0}
+                            onChange={event => setSelectedIds(event.target.checked ? new Set(dbs.map(db => db.chatId)) : new Set())}
+                            aria-label="全选数据库"
+                        />
+                        全选（已选 {selectedIds.size}/{dbs.length}）
+                    </label>
+                    <button
+                        onClick={() => handleExport(dbs.filter(db => selectedIds.has(db.chatId)).map(db => db.chatId), true)}
+                        aria-label="批量导出选中数据库"
+                        disabled={loading || selectedIds.size === 0}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-background border border-border hover:bg-muted transition-colors disabled:opacity-50"
+                    >
+                        <Download size={14} />
+                        导出选中（{selectedIds.size}）
+                    </button>
+                </div>
                 {dbs.length === 0 && !loading ? (
                     <div className="text-sm text-muted-foreground/60 py-2">暂无本地数据库</div>
                 ) : (
@@ -119,6 +252,14 @@ export const GlobalDatabaseList: React.FC = () => {
                             const isCurrent = db.chatId === currentChatId;
                             return (
                                 <div key={db.chatId} className={`flex items-center justify-between p-2 rounded border ${isCurrent ? 'bg-primary/5 border-primary/20' : 'bg-background border-border'} text-sm`}>
+                                    <input
+                                        type="checkbox"
+                                        checked={selectedIds.has(db.chatId)}
+                                        disabled={loading}
+                                        onChange={event => handleSelect(db.chatId, event.target.checked)}
+                                        aria-label={`选择数据库 ${db.chatId}`}
+                                        className="mr-2 shrink-0"
+                                    />
                                     <div className="min-w-0 flex-1 pr-4">
                                         <div className="flex items-center gap-2">
                                             <span className={`font-medium truncate ${isCurrent ? 'text-primary' : 'text-foreground'}`}>
@@ -130,6 +271,16 @@ export const GlobalDatabaseList: React.FC = () => {
                                             修改时间: {formatTime(db.lastUpdateTime)}
                                         </div>
                                     </div>
+                                    <button
+                                        onClick={() => handleExport([db.chatId], false)}
+                                        disabled={loading}
+                                        className="inline-flex items-center gap-1 p-1.5 rounded text-muted-foreground hover:bg-muted hover:text-foreground transition-colors disabled:opacity-50 shrink-0"
+                                        title="导出此库为 JSON"
+                                        aria-label={`导出数据库 ${db.chatId}`}
+                                    >
+                                        <Download size={16} />
+                                        <span className="text-xs">导出</span>
+                                    </button>
                                     <button
                                         onClick={() => handleDelete(db.chatId)}
                                         disabled={isCurrent || loading}
@@ -148,6 +299,17 @@ export const GlobalDatabaseList: React.FC = () => {
                     </div>
                 )}
             </div>
+            {importPreview && (
+                <DatabaseImportModal entries={importPreview.entries} errors={importPreview.errors} selected={selectedImports}
+                    existingChatIds={dbs.map(db => db.chatId)} loading={loading} progress={operationProgress}
+                    onClose={() => setImportPreview(null)} onImport={handleImportExecute}
+                    onSelectAll={checked => setSelectedImports(checked ? new Set(importPreview.entries.map((_, index) => index)) : new Set())}
+                    onSelect={(index, checked) => setSelectedImports(previous => {
+                        const next = new Set(previous);
+                        if (checked) {next.add(index);} else {next.delete(index);}
+                        return next;
+                    })} />
+            )}
         </div>
     );
 };
