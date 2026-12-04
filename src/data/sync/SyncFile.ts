@@ -78,12 +78,11 @@ export async function readSyncMetadata(response: Response): Promise<SyncMetadata
             text += decoder.decode(value, { stream: true });
 
             // 新文件的元数据位于开头，可提早终止；旧文件必须继续读取到结尾。
-            if (text.length <= 102_400) {
-                const meta = readLeadingMetadata(text);
-                if (meta) {
-                    await reader.cancel();
-                    return meta;
-                }
+            // 网络首块可以大于 100 KB；仍只检查头部，避免无谓读取整个记忆库。
+            const meta = readLeadingMetadata(text.slice(0, 102_400));
+            if (meta) {
+                await reader.cancel();
+                return meta;
             }
         }
         text += decoder.decode();

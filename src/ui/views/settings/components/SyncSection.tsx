@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import type { ChatSyncStatus } from '@/data/sync/SyncService';
 import { useConfigStore } from "@/state/configStore";
 import { Switch } from "@/ui/components/core/Switch";
 import { LogModule, Logger } from "@/core/logger";
@@ -8,9 +9,33 @@ export const SyncSection: React.FC = () => {
     const [syncStatus, setSyncStatus] = useState<'idle' | 'check' | 'syncing' | 'success' | 'error'>('idle');
     const [syncMessage, setSyncMessage] = useState<string>('');
     const [lastSyncTime, setLastSyncTime] = useState<number>(0);
+    const [chatStatus, setChatStatus] = useState<ChatSyncStatus | null>(null);
 
-    const handleConfigChange = (key: keyof typeof syncConfig) => (checked: boolean) => {
-        updateConfig('syncConfig', { ...syncConfig, [key]: checked } as any);
+    useEffect(() => {
+        let disposed = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const refresh = async () => {
+            try {
+                const { getSTContext } = await import('@/integrations/tavern');
+                const chatId = getSTContext()?.chatId;
+                const { syncService } = await import('@/data/sync/SyncService');
+                const status = chatId ? await syncService.getChatSyncStatus(chatId) : null;
+                if (!disposed) {
+                    setChatStatus(status);
+                    setLastSyncTime(status?.lastSyncedAt || 0);
+                }
+            } catch (error) {
+                Logger.debug(LogModule.DATA_SYNC, '读取同步状态失败', error);
+            } finally {
+                if (!disposed) {timer = setTimeout(refresh, 2000);}
+            }
+        };
+        void refresh();
+        return () => {disposed = true; clearTimeout(timer);};
+    }, []);
+
+    const handleConfigChange = (key: 'enabled' | 'autoSync') => (checked: boolean) => {
+        updateConfig('syncConfig', previous => ({ ...previous, [key]: checked }));
     };
 
     const handleManualSync = async () => {
@@ -35,8 +60,6 @@ export const SyncSection: React.FC = () => {
 
             // 使用 autoSync 智能同步
             const result = await syncService.autoSync(chatId);
-
-            setLastSyncTime(Date.now());
 
             switch (result) {
                 case 'downloaded': {
@@ -66,7 +89,7 @@ export const SyncSection: React.FC = () => {
                 }
                 case 'conflict': {
                     setSyncStatus('error');
-                    setSyncMessage('同步期间本地记忆已更新，已保留本地数据');
+                    setSyncMessage('存在同步冲突，已保留数据，请核对后选择上传或下载');
                     break;
                 }
                 case 'error':
@@ -129,7 +152,7 @@ export const SyncSection: React.FC = () => {
                     <div className="flex items-center justify-between">
                         <div className="min-w-0 flex-1">
                             <span className="text-sm text-muted-foreground">自动同步</span>
-                            <p className="text-xs text-muted-foreground/60">数据变动3秒后自动上传</p>
+                            <p className="text-xs text-muted-foreground/60">合并间隔内的修改，无变动时不上传</p>
                         </div>
                         <Switch
                             checked={syncConfig.autoSync ?? true}
@@ -137,6 +160,26 @@ export const SyncSection: React.FC = () => {
                             className="scale-90"
                         />
                     </div>
+
+                    <div className="flex items-center justify-between gap-3">
+                        <label htmlFor="engram-sync-interval" className="text-sm text-muted-foreground">自动上传间隔</label>
+                        <select
+                            id="engram-sync-interval"
+                            value={syncConfig.uploadInterval ?? 60}
+                            disabled={!syncConfig.autoSync}
+                            onChange={event => updateConfig('syncConfig', previous => ({ ...previous, uploadInterval: Number(event.target.value) }))}
+                            className="px-2 py-1 text-xs rounded-md bg-background border border-border disabled:opacity-50"
+                        >
+                            <option value={30}>30 秒</option>
+                            <option value={60}>1 分钟（推荐）</option>
+                            <option value={300}>5 分钟</option>
+                        </select>
+                    </div>
+
+                    <p className="text-xs text-muted-foreground/60" role="status" aria-label="当前聊天同步状态">
+                        {chatStatus?.uploading ? '正在上传' : chatStatus?.failed ? '上传未完成，修改已保存在本地；自动同步开启后将重试' :
+                            chatStatus?.pending ? '本地有修改待同步，可点击立即同步' : chatStatus?.lastSyncedAt ? '当前修改已同步' : '暂无同步记录'}
+                    </p>
 
                     <div className="flex items-center justify-between">
                         <div className="min-w-0 flex-1">
@@ -147,7 +190,7 @@ export const SyncSection: React.FC = () => {
                         </div>
                         <button
                             onClick={handleManualSync}
-                            disabled={syncStatus === 'syncing'}
+                            disabled={syncStatus === 'check' || syncStatus === 'syncing'}
                             className="px-3 py-1.5 text-xs font-medium rounded-md bg-background border border-border hover:bg-muted transition-colors disabled:opacity-50"
                         >
                             立即同步
@@ -156,7 +199,8 @@ export const SyncSection: React.FC = () => {
 
                     <ul className="mt-2 text-xs text-muted-foreground/60 p-2 bg-background/50 rounded list-disc list-inside">
                         <li>同步数据保存在酒馆用户文件目录，每个聊天使用独立文件</li>
-                        <li>跨设备同步需手动点击"上传"或开启自动同步</li>
+                        <li>立即同步会上传本地更新或恢复服务端更新</li>
+                        <li>同时修改多台设备的数据会提示冲突，请核对后选择恢复方式</li>
                         <li>请定期备份重要数据</li>
                     </ul>
                 </div>
@@ -165,6 +209,7 @@ export const SyncSection: React.FC = () => {
             {/* 强制操作区 - 仅用于调试或手动恢复 */}
             <div className="flex gap-2 justify-end pt-2 border-t border-border/50">
                 <button
+                    disabled={syncStatus === 'check' || syncStatus === 'syncing'}
                     onClick={async () => {
                         try {
                             setSyncStatus('syncing');
@@ -194,6 +239,7 @@ export const SyncSection: React.FC = () => {
                     强制上传 (覆盖服务端)
                 </button>
                 <button
+                    disabled={syncStatus === 'check' || syncStatus === 'syncing'}
                     onClick={async () => {
                         try {
                             setSyncStatus('syncing');

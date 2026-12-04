@@ -1,14 +1,49 @@
 import { LogModule, Logger } from '@/core/logger';
 import { getRequestHeaders, getSTContext } from '@/integrations/tavern';
-import type { ChatDataDump} from '@/data/db';
+import type { ChatDataDump, ChatDatabase } from '@/data/db';
 import { getDbForChat, exportChatData, importChatData, SyncConflictError } from '@/data/db';
-import { debounce } from 'lodash';
 import { SettingsManager } from '@/config/settings';
+import Dexie from 'dexie';
 import { notificationService } from '@/ui/services/NotificationService';
 import { getSyncFileName, getLegacySyncFileName, needsLegacyConfirmation, readSyncMetadata } from './SyncFile';
 
 const MODULE = LogModule.DATA_SYNC;
-const DEBOUNCE_DELAY = 3000;
+const DEFAULT_UPLOAD_INTERVAL = 60;
+
+interface SyncVersion {
+    timestamp: number;
+    revision: string;
+}
+
+interface LocalSyncState extends SyncVersion {
+    acknowledged?: SyncVersion & { syncedAt: number };
+}
+
+interface UploadState {
+    dirty: boolean;
+    uploading: boolean;
+    failures: number;
+    lastAttemptAt: number;
+    pendingSince: number;
+    cancelled: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+    controller?: AbortController;
+}
+
+export interface ChatSyncStatus {
+    pending: boolean;
+    uploading: boolean;
+    failed: boolean;
+    lastSyncedAt: number;
+}
+
+export interface RemoteSyncStatus {
+    exists: boolean;
+    timestamp: number;
+    revision?: string;
+    requiresConfirmation?: boolean;
+    error?: boolean;
+}
 
 export interface LegacySyncPreview {
     fileName: string;
@@ -19,320 +54,378 @@ export interface LegacySyncPreview {
 
 type ConfirmLegacySync = (preview: LegacySyncPreview) => boolean | Promise<boolean>;
 
+function versionOf(meta: Record<string, any>): SyncVersion {
+    return { timestamp: Number(meta.lastModified) || 0, revision: String(meta.syncRevision || '') };
+}
+
+function sameVersion(a: SyncVersion, b: SyncVersion): boolean {
+    return a.timestamp === b.timestamp && a.revision === b.revision;
+}
+
 class SyncService {
     private static instance: SyncService;
-    private debouncedUploads = new Map<string, () => void>();
+    private uploads = new Map<string, UploadState>();
+    private operations = new Map<string, Promise<unknown>>();
+    private automaticChecks = new Map<string, Promise<void>>();
+    private deletedChats = new Set<string>();
     private importingChats = new Map<string, number>();
+    private syncConfigKey = '';
 
-    public get isImportingState(): boolean {
-        return this.importingChats.size > 0;
-    }
-
-    public isImportingChat(chatId: string): boolean {
-        return this.importingChats.has(chatId);
-    }
+    public get isImportingState(): boolean { return this.importingChats.size > 0; }
+    public isImportingChat(chatId: string): boolean { return this.importingChats.has(chatId); }
 
     private constructor() {
-        Logger.info(MODULE, `Initialized SyncService`);
+        Logger.info(MODULE, 'Initialized SyncService');
+        SettingsManager.subscribe(() => {
+            const config = SettingsManager.getSettings().syncConfig;
+            const key = `${config?.enabled}:${config?.autoSync}:${this.uploadInterval()}`;
+            if (key === this.syncConfigKey) {return;}
+            this.syncConfigKey = key;
+            for (const [chatId, state] of this.uploads) {
+                this.clearUploadTimer(state);
+                this.queueUpload(chatId, state);
+            }
+            const currentChatId = getSTContext()?.chatId;
+            if (currentChatId && this.autoSyncEnabled()) {void this.autoSyncDownload(currentChatId);}
+        });
         this.initEventListeners();
     }
 
     private initEventListeners() {
-        // 动态导入 EventBus 以避免循环依赖（如果 EventBus 依赖其他模块）
-        // 这里假设 EventBus 是独立的或我们延迟绑定
-        // 为确保安全，我们在第一次 getInstance 时不强依赖 Tavern 上下文，
-        // 而是依靠外部调用 init 或在构造函数中尝试
         setTimeout(async () => {
             const { EventBus, TavernEventType } = await import('@/integrations/tavern');
-
-            // 监听聊天切换事件
-            EventBus.on(TavernEventType.CHAT_CHANGED, async () => {
-                const { getSTContext } = await import('@/integrations/tavern');
+            EventBus.on(TavernEventType.CHAT_CHANGED, () => {
                 const chatId = getSTContext()?.chatId;
-                if (chatId) {
-                    Logger.info(MODULE, `Chat changed to ${chatId}, checking sync...`);
-                    // 延迟一点等待 DB 准备好
-                    setTimeout(() => this.autoSyncDownload(chatId), 1000);
-                }
+                if (chatId) {setTimeout(() => void this.autoSyncDownload(chatId), 1000);}
             });
-
-            // 首次加载也检查一次
-            const { getSTContext } = await import('@/integrations/tavern');
             const initialChatId = getSTContext()?.chatId;
-            if (initialChatId) {
-                this.autoSyncDownload(initialChatId);
-            }
-
-            // P1 Fix: 增加可见性监听，实现“重回焦点即检查同步”
+            if (initialChatId) {void this.autoSyncDownload(initialChatId);}
             document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    const currentChatId = getSTContext()?.chatId;
-                    if (currentChatId) {
-                        Logger.debug(MODULE, 'Tab became visible, checking sync...');
-                        this.autoSyncDownload(currentChatId);
-                    }
-                }
+                const chatId = getSTContext()?.chatId;
+                if (document.visibilityState === 'visible' && chatId) {void this.autoSyncDownload(chatId);}
             });
         }, 2000);
     }
 
     public static getInstance(): SyncService {
-        if (!SyncService.instance) {
-            SyncService.instance = new SyncService();
-        }
+        if (!SyncService.instance) {SyncService.instance = new SyncService();}
         return SyncService.instance;
     }
 
-    /**
-     * 获取同步文件的完整 URL (用于 fetch)
-     */
-    private getSyncFileUrl(fileName: string): string {
-        // 酒馆上传的文件在 /user/files/ 目录下
-        // 添加时间戳防止缓存
-        return `/user/files/${fileName}?t=${Date.now()}`;
+    private uploadInterval(): number {
+        const seconds = Number(SettingsManager.getSettings().syncConfig?.uploadInterval);
+        return (Number.isFinite(seconds) && seconds >= 30 && seconds <= 300 ? seconds : DEFAULT_UPLOAD_INTERVAL) * 1000;
     }
 
-    /** 仅在新文件不存在时回退旧名称；请求错误不得伪装成旧数据。 */
+    private autoSyncEnabled(): boolean {
+        const config = SettingsManager.getSettings().syncConfig;
+        return Boolean(config?.enabled && config.autoSync);
+    }
+
+    private uploadState(chatId: string): UploadState {
+        if (!this.uploads.has(chatId)) {
+            this.uploads.set(chatId, { dirty: false, uploading: false, failures: 0, lastAttemptAt: 0, pendingSince: 0, cancelled: false });
+        }
+        return this.uploads.get(chatId)!;
+    }
+
+    private clearUploadTimer(state: UploadState): void {
+        clearTimeout(state.timer);
+        state.timer = undefined;
+    }
+
+    // 上传、下载共用队列，确保旧上传不能在新下载后覆盖服务端。
+    private withChatLock<T>(chatId: string, operation: () => Promise<T>): Promise<T> {
+        const previous = this.operations.get(chatId) ?? Promise.resolve();
+        const task = previous.catch(() => undefined).then(async () => {
+            const state = this.uploads.get(chatId);
+            const controller = new AbortController();
+            if (state && !state.cancelled) {state.controller = controller;}
+            const timeout = setTimeout(() => controller.abort(), 120_000);
+            try {
+                // 同源标签页可共享浏览器锁；普通 HTTP 环境沿用本页队列。
+                if (typeof navigator !== 'undefined' && navigator.locks && !state?.cancelled) {
+                    let entered = false;
+                    try {
+                        return await navigator.locks.request(`engram-sync:${getSyncFileName(chatId)}`, { signal: controller.signal }, () => {
+                            entered = true;
+                            return operation();
+                        });
+                    } catch (error) {
+                        if (entered || !controller.signal.aborted) {throw error;}
+                    }
+                }
+                return await operation();
+            } finally {
+                clearTimeout(timeout);
+                if (state) {state.controller = undefined;}
+            }
+        });
+        const completion = task.finally(() => {
+            if (this.operations.get(chatId) === completion) {
+                this.operations.delete(chatId);
+                const state = this.uploads.get(chatId);
+                if (state) {this.queueUpload(chatId, state);}
+            }
+        });
+        this.operations.set(chatId, completion);
+        return completion;
+    }
+
+    private async readLocalState(db: ChatDatabase): Promise<LocalSyncState> {
+        const rows = await db.meta.bulkGet(['lastModified', 'syncRevision', '_sync']);
+        return {
+            timestamp: Number(rows[0]?.value) || 0,
+            revision: String(rows[1]?.value || ''),
+            acknowledged: rows[2]?.value as LocalSyncState['acknowledged'],
+        };
+    }
+
+    public async getChatSyncStatus(chatId: string): Promise<ChatSyncStatus> {
+        // 状态面板轮询不得在用户删除聊天后重新创建空库。
+        if (this.deletedChats.has(chatId) || !await Dexie.exists(`Engram_${chatId}`)) {
+            return { pending: false, uploading: false, failed: false, lastSyncedAt: 0 };
+        }
+        const local = await this.readLocalState(getDbForChat(chatId));
+        const state = this.uploads.get(chatId);
+        return {
+            pending: Boolean(state?.dirty || (local.timestamp && (!local.acknowledged || !sameVersion(local, local.acknowledged)))),
+            uploading: Boolean(state?.uploading),
+            failed: Boolean(state?.failures),
+            lastSyncedAt: local.acknowledged?.syncedAt || 0,
+        };
+    }
+
+    /** 合并固定时间窗口内的修改，持续写入也不会无限延后上传。 */
+    public scheduleUpload(chatId: string): void {
+        if (this.isImportingChat(chatId)) {return;}
+        // 真正的新写入可以重新启用该聊天；初始化或焦点事件不能撤销删除。
+        this.deletedChats.delete(chatId);
+        const state = this.uploadState(chatId);
+        if (!state.dirty) {state.pendingSince = Date.now();}
+        state.dirty = true;
+        this.queueUpload(chatId, state);
+    }
+
+    private queueUpload(chatId: string, state: UploadState): void {
+        if (!state.dirty || state.cancelled || this.deletedChats.has(chatId) || state.timer || this.operations.has(chatId) || !this.autoSyncEnabled()) {return;}
+        const interval = this.uploadInterval();
+        const retryDelay = Math.min(300_000, interval * 2 ** Math.min(state.failures, 3));
+        const delay = Math.max(0, (state.lastAttemptAt ? state.lastAttemptAt + retryDelay : state.pendingSince + interval) - Date.now());
+        state.timer = setTimeout(() => {
+            state.timer = undefined;
+            if (!this.autoSyncEnabled() || state.cancelled) {return;}
+            void this.withChatLock(chatId, async () => {
+                if (!this.autoSyncEnabled() || state.cancelled) {return;}
+                // 手动上传可能排在定时任务前面，需要重新检查频率。
+                if (state.lastAttemptAt && Date.now() - state.lastAttemptAt < this.uploadInterval()) {return;}
+                const local = await this.readLocalState(getDbForChat(chatId));
+                if (!state.failures && local.acknowledged && sameVersion(local, local.acknowledged)) {
+                    await this.performUpload(chatId, state, false);
+                    return;
+                }
+                const remote = await this.getRemoteStatus(chatId);
+                if (state.cancelled || !this.autoSyncEnabled()) {return;}
+                if (remote.error || remote.requiresConfirmation || this.remoteConflicts(local, remote)) {
+                    state.failures++;
+                    state.lastAttemptAt = Date.now();
+                    return;
+                }
+                await this.performUpload(chatId, state, false);
+            }).catch(error => Logger.error(MODULE, `Auto-upload failed for ${chatId}`, error));
+        }, delay);
+    }
+
+    private getSyncFileUrl(fileName: string): string { return `/user/files/${fileName}?t=${Date.now()}`; }
+
     private async fetchRemoteFile(chatId: string) {
         const candidates = [getSyncFileName(chatId), getLegacySyncFileName(chatId)];
         for (const [index, fileName] of candidates.entries()) {
-            const response = await fetch(this.getSyncFileUrl(fileName));
-            if (response.status === 404) {
-                await response.body?.cancel();
-                continue;
-            }
+            const response = await fetch(this.getSyncFileUrl(fileName), { signal: this.uploads.get(chatId)?.controller?.signal });
+            if (response.status === 404) {await response.body?.cancel(); continue;}
             if (!response.ok) {throw new Error(`同步读取失败: HTTP ${response.status}`);}
             return { response, fileName, legacy: index === 1 };
         }
         return null;
     }
 
-    /**
-     * 调度自动上传（防抖）
-     */
-    public scheduleUpload(chatId: string) {
-        // 检查导入锁
-        if (this.isImportingChat(chatId)) {
-            Logger.debug(MODULE, `Skipping upload schedule for ${chatId} (Importing)`);
-            return;
-        }
-
-        // 检查配置
-        const config = SettingsManager.getSettings().syncConfig;
-        if (!config?.enabled || !config?.autoSync) {
-            return;
-        }
-
-        if (!this.debouncedUploads.has(chatId)) {
-            const uploadFn = debounce(() => {
-                // 再次检查配置，防止在 debounce 期间被关闭
-                const currentConfig = SettingsManager.getSettings().syncConfig;
-                if (!currentConfig?.enabled || !currentConfig?.autoSync) {
-                    return;
-                }
-
-                this.upload(chatId).catch(error => {
-                    Logger.error(MODULE, `Auto-upload failed for ${chatId}`, error);
-                });
-            }, DEBOUNCE_DELAY);
-            this.debouncedUploads.set(chatId, uploadFn);
-        }
-
-        const fn = this.debouncedUploads.get(chatId);
-        if (fn) {fn();}
+    /** 默认保留强制上传行为；并发调用合并为同一版本的一次上传。 */
+    public upload(chatId: string, force = true): Promise<boolean> {
+        this.deletedChats.delete(chatId);
+        const state = this.uploadState(chatId);
+        const busy = this.operations.has(chatId);
+        this.clearUploadTimer(state);
+        return this.withChatLock(chatId, () => this.performUpload(chatId, state, force && !busy));
     }
 
-    /**
-     * 上传当前聊天数据到服务端 (作为文件)
-     */
-    public async upload(chatId: string): Promise<boolean> {
+    private async performUpload(chatId: string, state: UploadState, force: boolean): Promise<boolean> {
+        if (state.cancelled) {return false;}
         try {
-            Logger.info(MODULE, `Starting upload for ${chatId}...`);
-            const db = await getDbForChat(chatId);
+            const db = getDbForChat(chatId);
+            const local = await this.readLocalState(db);
+            // 强制恢复远端备份失败后，即使本地版本没变，也必须允许重试。
+            if (!force && !state.failures && local.acknowledged && sameVersion(local, local.acknowledged)) {
+                state.dirty = false;
+                state.failures = 0;
+                return true;
+            }
+            state.uploading = true;
+            state.dirty = true;
+            state.lastAttemptAt = Date.now();
+            if (!local.timestamp) {
+                await db.transaction('rw', db.meta, async () => {
+                    if (!(await db.meta.get('lastModified'))?.value) {
+                        await db.meta.put({ key: 'lastModified', value: Math.max(1, Date.now()) });
+                    }
+                });
+            }
             const dump = await exportChatData(db);
-
-            // 使用数据库中的 lastModified 作为同步时间戳
-            // 如果是首次上传或旧库，可能没有 lastModified，则使用当前时间并写入
-            let lastModified = (await db.meta.get('lastModified'))?.value as number;
-
-            if (!lastModified) {
-                lastModified = Date.now();
-                await db.meta.put({ key: 'lastModified', value: lastModified });
-                // 更新 dump 中的 meta 以包含新的时间戳
-                dump.meta['lastModified'] = lastModified;
-            }
-
-            const timestamp = lastModified;
-
-            Logger.debug(MODULE, `导出中: ${dump.events.length} 事件, ${dump.entities.length} 实体`);
-
+            // 版本必须来自同一个快照，不能读到导出完成后才产生的时间戳。
             const jsonString = JSON.stringify(dump);
-            
-            // P3 Fix: 增加超大文件预警，防止静默同步失败喵
-            const sizeInMB = jsonString.length / (1024 * 1024);
-            if (sizeInMB > 15) {
-                Logger.warn(MODULE, `同步内容过大 (${sizeInMB.toFixed(2)} MB), 可能会导致同步缓慢或失败喵！`);
-                notificationService.warning(`记忆库较大 (${sizeInMB.toFixed(2)} MB), 同步可能需要更长时间喵~`, 'Sync');
+            const blob = new Blob([jsonString], { type: 'application/json' });
+            if (blob.size > 15 * 1024 * 1024) {
+                Logger.warn(MODULE, `同步内容较大 (${(blob.size / 1024 / 1024).toFixed(2)} MB)`);
+                notificationService.warning(`记忆库较大 (${(blob.size / 1024 / 1024).toFixed(2)} MB), 同步可能需要更长时间喵~`, 'Sync');
             }
-
-            const fileName = getSyncFileName(chatId);
-
-            // P0 Fix: 异步转码方案，防止大文件阻塞主线程
-            // 使用 Blob + FileReader 转码为数据 URL，它能流式处理并释放 CPU 压力
             const base64Data = await new Promise<string>((resolve, reject) => {
-                const blob = new Blob([jsonString], { type: 'application/json' });
                 const reader = new FileReader();
-                reader.onload = () => {
-                    const result = reader.result as string;
-                    // FileReader 的 result 包含 "data:application/json;base64," 前缀，需要剔除
-                    const base64 = result.split(',')[1];
-                    resolve(base64);
-                };
+                reader.onload = () => resolve((reader.result as string).split(',')[1]);
                 reader.onerror = () => reject(new Error('Base64 encoding failed'));
                 reader.readAsDataURL(blob);
             });
-
-            // 使用 /api/files/upload 上传 (带重试逻辑)
-            let response: Response | null = null;
-            for (let i = 0; i < 3; i++) {
+            if (state.cancelled) {return false;}
+            state.controller ??= new AbortController();
+            let response: Response | undefined;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                if (state.cancelled) {return false;}
                 try {
                     response = await fetch('/api/files/upload', {
-                        body: JSON.stringify({
-                            name: fileName,
-                            data: base64Data
-                        }),
-                        headers: getRequestHeaders(),
-                        method: 'POST'
+                        method: 'POST', headers: getRequestHeaders(), signal: state.controller.signal,
+                        body: JSON.stringify({ name: getSyncFileName(chatId), data: base64Data }),
                     });
                     if (response.ok) {break;}
-                    Logger.warn(MODULE, `Upload attempt ${i + 1} failed, retrying...`);
+                    await response.body?.cancel();
                 } catch (error) {
-                    if (i === 2) throw error;
-                    await new Promise(r => setTimeout(r, 1000 * (i + 1))); // 指数退避
+                    if (state.cancelled || attempt === 2) {throw error;}
                 }
+                if (attempt < 2) {await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));}
             }
-
-            if (!response || !response.ok) {
-                const errText = await response?.text();
-                throw new Error(`Upload failed after 3 attempts: ${response?.statusText} - ${errText}`);
-            }
-
-            Logger.success(MODULE, `上传完成: ${fileName}`);
+            if (state.cancelled) {return false;}
+            if (!response?.ok) {throw new Error(`Upload failed: HTTP ${response?.status}`);}
+            const acknowledged = { ...versionOf(dump.meta), syncedAt: Date.now() };
+            await db.meta.put({ key: '_sync', value: acknowledged });
+            const current = await this.readLocalState(db);
+            state.dirty = !sameVersion(current, acknowledged);
+            if (!state.dirty) {state.pendingSince = 0;}
+            state.failures = 0;
+            Logger.success(MODULE, `上传完成: ${getSyncFileName(chatId)}`);
             return true;
         } catch (error) {
-            Logger.error(MODULE, `Upload error for ${chatId}`, error);
+            if (!state.cancelled) {
+                state.dirty = true;
+                state.failures++;
+                Logger.error(MODULE, `Upload error for ${chatId}`, error);
+            }
             return false;
+        } finally {
+            state.uploading = false;
         }
     }
 
-    /**
-     * 删除远程同步文件 (及本地 user/files/ 下的对应文件)
-     */
+    /** 删除数据库前取消排队任务并等正在进行的操作结束，避免重新创建空库。 */
+    public async cancelSync(chatId: string, preventAutomatic = false): Promise<void> {
+        if (preventAutomatic) {this.deletedChats.add(chatId);}
+        const state = this.uploadState(chatId);
+        state.cancelled = true;
+        this.clearUploadTimer(state);
+        state.controller?.abort();
+        await this.operations.get(chatId)?.catch(() => undefined);
+        this.uploads.delete(chatId);
+    }
+
     public async purge(chatId: string): Promise<void> {
+        await this.cancelSync(chatId, true);
         try {
             const deleteFile = (fileName: string) => fetch('/api/files/delete', {
-                body: JSON.stringify({ path: fileName }),
-                headers: getRequestHeaders(),
-                method: 'POST'
+                body: JSON.stringify({ path: fileName }), headers: getRequestHeaders(), method: 'POST',
             });
             await deleteFile(getSyncFileName(chatId));
-
-            // 旧名称可能被多个聊天共用；只有归属可验证时才能联动删除。
-            const legacyName = getLegacySyncFileName(chatId);
-            const response = await fetch(this.getSyncFileUrl(legacyName));
-            if (response.ok) {
-                const meta = await readSyncMetadata(response);
-                if (!needsLegacyConfirmation(chatId, meta, true)) {
-                    await deleteFile(legacyName);
-                }
+            const response = await fetch(this.getSyncFileUrl(getLegacySyncFileName(chatId)));
+            if (response.ok && !needsLegacyConfirmation(chatId, await readSyncMetadata(response), true)) {
+                await deleteFile(getLegacySyncFileName(chatId));
             }
-        } catch {
-            // Ignore purge errors
-        }
+        } catch { /* 保持旧的清理失败容错行为。 */ }
     }
 
-    /**
-     * 检查远程状态
-     * 尝试下载文件头或整个文件来检查是否存在和更新时间
-     */
-    public async getRemoteStatus(chatId: string): Promise<{ exists: boolean, timestamp: number, requiresConfirmation?: boolean }> {
+    public async getRemoteStatus(chatId: string): Promise<RemoteSyncStatus> {
         try {
             const remote = await this.fetchRemoteFile(chatId);
             if (!remote) {return { exists: false, timestamp: 0 };}
             const meta = await readSyncMetadata(remote.response);
             const requiresConfirmation = needsLegacyConfirmation(chatId, meta, remote.legacy);
-            const timestamp = Number(meta.lastModified) || 0;
-            return { exists: true, timestamp, ...(requiresConfirmation ? { requiresConfirmation: true } : {}) };
+            return {
+                exists: true, timestamp: Number(meta.lastModified) || 0,
+                ...(meta.syncRevision ? { revision: String(meta.syncRevision) } : {}),
+                ...(requiresConfirmation ? { requiresConfirmation: true } : {}),
+            };
         } catch (error) {
             Logger.warn(MODULE, `无法读取 ${chatId} 的同步状态`, error);
-            return { exists: false, timestamp: 0 };
+            return { exists: false, timestamp: 0, error: true };
         }
     }
 
-    /**
-     * 下载并导入数据
-     */
-    public async download(chatId: string, confirmLegacy?: ConfirmLegacySync, expectedLocal?: ChatDataDump): Promise<string> {
+    private remoteConflicts(local: LocalSyncState, remote: RemoteSyncStatus): boolean {
+        if (!remote.exists) {return false;}
+        const remoteVersion = { timestamp: remote.timestamp, revision: remote.revision || '' };
+        if (sameVersion(local, remoteVersion)) {return false;}
+        // 本地与远端都在上次同步后发生修改时，整库覆盖无法自动合并。
+        return remote.timestamp >= local.timestamp || Boolean(local.acknowledged &&
+            !sameVersion(local, local.acknowledged) && !sameVersion(remoteVersion, local.acknowledged));
+    }
+
+    public download(chatId: string, confirmLegacy?: ConfirmLegacySync, expectedLocal?: ChatDataDump): Promise<string> {
+        this.deletedChats.delete(chatId);
+        const state = this.uploadState(chatId);
+        return this.withChatLock(chatId, () => this.performDownload(chatId, state, confirmLegacy, expectedLocal));
+    }
+
+    private async performDownload(chatId: string, state: UploadState, confirmLegacy?: ConfirmLegacySync, expectedLocal?: ChatDataDump): Promise<string> {
         try {
+            if (state.cancelled) {return 'cancelled';}
             const db = getDbForChat(chatId);
             const localSnapshot = expectedLocal ?? await exportChatData(db);
-            Logger.info(MODULE, `Downloading for ${chatId}...`);
             const remote = await this.fetchRemoteFile(chatId);
             if (!remote) {return 'no_data';}
             const dump = await remote.response.json() as ChatDataDump;
-
-            if (!Array.isArray(dump.events) || !Array.isArray(dump.entities)) {
-                throw new Error('Invalid file format: missing events or entities');
-            }
+            if (!Array.isArray(dump.events) || !Array.isArray(dump.entities)) {throw new Error('Invalid file format: missing events or entities');}
             const meta = dump.meta || {};
             if (needsLegacyConfirmation(chatId, meta, remote.legacy)) {
                 if (!confirmLegacy) {return 'legacy_unverified';}
-                const confirmed = await confirmLegacy({
-                    fileName: remote.fileName,
-                    eventCount: dump.events.length,
-                    entityCount: dump.entities.length,
+                if (!await confirmLegacy({
+                    fileName: remote.fileName, eventCount: dump.events.length, entityCount: dump.entities.length,
                     summaryPreview: dump.events.slice(0, 2).map(event => String(event.summary || '').slice(0, 150)).join('\n'),
-                });
-                if (!confirmed) {return 'cancelled';}
+                })) {return 'cancelled';}
             }
-            // 状态查询和文件下载是两次请求，实际取到的文件也必须比本地更新。
-            if (expectedLocal && (Number(meta.lastModified) || 0) <= (Number(expectedLocal.meta.lastModified) || 0)) {
-                return 'synced';
-            }
-
-            // 恢复旧数据时补充归属，保留原时间戳及其他元数据。
+            if (expectedLocal && (Number(meta.lastModified) || 0) <= (Number(expectedLocal.meta.lastModified) || 0)) {return 'synced';}
+            if (state.cancelled) {return 'cancelled';}
             dump.meta = { ...meta, chatId };
-            if (meta.scope_state) {
-                dump.meta.scope_state = { ...meta.scope_state, chatId };
-            }
-
-            Logger.debug(MODULE, `接收数据: ${dump.events?.length} 事件, ${dump.entities?.length} 实体`);
-
+            if (meta.scope_state) {dump.meta.scope_state = { ...meta.scope_state, chatId };}
             this.importingChats.set(chatId, (this.importingChats.get(chatId) || 0) + 1);
-            try {
-                await importChatData(db, dump, localSnapshot);
-            } finally {
+            try {await importChatData(db, dump, localSnapshot);}
+            finally {
                 const remaining = (this.importingChats.get(chatId) || 1) - 1;
-                if (remaining > 0) {this.importingChats.set(chatId, remaining);}
-                else {this.importingChats.delete(chatId);}
+                if (remaining) {this.importingChats.set(chatId, remaining);} else {this.importingChats.delete(chatId);}
             }
-
-            // ImportChatData 应该包含了从服务端来的 meta（其中包含 lastModified）
-            // 因此不需要手动 patch 时间戳，数据库状态应当完全与远程一致
-            // 如果远程文件是旧版本的（没有 lastModified），则再次上传时会补上
-
-            // 验证写入
-            const eventCount = await db.events.count();
-            const entityCount = await db.entities.count();
-            Logger.debug(MODULE, `导入验证: ${eventCount} 事件, ${entityCount} 实体`);
-
-            // 迁移到不会碰撞的新名称，旧备份保留以便人工核对。
-            if (remote.legacy) {await this.upload(chatId);}
-
+            const acknowledged = { ...versionOf(dump.meta), syncedAt: Date.now() };
+            await db.meta.put({ key: '_sync', value: acknowledged });
+            state.dirty = !sameVersion(await this.readLocalState(db), acknowledged);
+            state.failures = 0;
+            this.clearUploadTimer(state);
+            // 已在同一个聊天队列里，直接迁移，保留旧文件。
+            if (remote.legacy) {await this.performUpload(chatId, state, true);}
             return 'success';
         } catch (error) {
             if (error instanceof SyncConflictError) {
-                Logger.warn(MODULE, error.message);
                 notificationService.warning(error.message, 'Engram');
                 return 'conflict';
             }
@@ -341,66 +434,63 @@ class SyncService {
         }
     }
 
-    /**
-     * 自动下载同步 (单向：远程 -> 本地)
-     * 用于切换聊天时检查
-     */
-    public async autoSyncDownload(chatId: string): Promise<void> {
-        const config = SettingsManager.getSettings().syncConfig;
-        if (!config?.enabled || !config?.autoSync) {return;}
-
-        const localSnapshot = await exportChatData(getDbForChat(chatId));
-        const remoteStatus = await this.getRemoteStatus(chatId);
-        if (!remoteStatus.exists || remoteStatus.requiresConfirmation) {return;}
-
-        // 检查本地时间
-        // 检查本地时间 (lastModified)
-        const localTs = Number(localSnapshot.meta.lastModified) || 0;
-
-        // 如果远程更新
-        if (remoteStatus.timestamp > localTs) {
-            Logger.info(MODULE, `Found newer remote data (${remoteStatus.timestamp} > ${localTs}), downloading...`);
-            const result = await this.download(chatId, undefined, localSnapshot);
-            if (result === 'success') {
-                notificationService.success('已自动同步云端数据', 'Engram', { timeOut: 3000 });
-            }
-        } else {
-            Logger.debug(MODULE, `Local data is up to date (Remote: ${remoteStatus.timestamp} <= Local: ${localTs})`);
-        }
+    /** 自动检查只下载；同一聊天的重复焦点事件共用一次检查。 */
+    public autoSyncDownload(chatId: string): Promise<void> {
+        if (!this.autoSyncEnabled() || this.deletedChats.has(chatId)) {return Promise.resolve();}
+        const active = this.automaticChecks.get(chatId);
+        if (active) {return active;}
+        const state = this.uploadState(chatId);
+        const task = this.withChatLock(chatId, () => this.synchronize(chatId, state, false))
+            .then(result => {
+                if (result === 'downloaded') {notificationService.success('已自动同步云端数据', 'Engram', { timeOut: 3000 });}
+            })
+            .catch(error => Logger.error(MODULE, `Sync check failed for ${chatId}`, error))
+            .finally(() => this.automaticChecks.delete(chatId));
+        this.automaticChecks.set(chatId, task);
+        return task;
     }
 
-    /**
-     * 自动检查并同步
-     * @returns 'downloaded' | 'uploaded' | 'synced' | 'error' | 'ignored'
-     */
-    public async autoSync(chatId: string): Promise<string> {
-        const localSnapshot = await exportChatData(getDbForChat(chatId));
-        const remoteStatus = await this.getRemoteStatus(chatId);
+    /** 手动立即同步：本地更新时直接上传，绕过自动上传间隔。 */
+    public autoSync(chatId: string): Promise<string> {
+        this.deletedChats.delete(chatId);
+        const state = this.uploadState(chatId);
+        this.clearUploadTimer(state);
+        return this.withChatLock(chatId, () => this.synchronize(chatId, state, true));
+    }
 
-        // 1. 远程无数据 -> 忽略
-        if (!remoteStatus.exists) {
-            return 'ignored';
+    private async synchronize(chatId: string, state: UploadState, allowUpload: boolean): Promise<string> {
+        if (state.cancelled || (!allowUpload && (!this.autoSyncEnabled() || this.deletedChats.has(chatId)))) {return 'ignored';}
+        const db = getDbForChat(chatId);
+        // 普通检查只读取三条 meta；确认需要下载后才获取完整冲突保护快照。
+        const before = await this.readLocalState(db);
+        if (before.timestamp && (!before.acknowledged || !sameVersion(before, before.acknowledged))) {
+            if (!state.dirty) {state.pendingSince = Date.now();}
+            state.dirty = true;
         }
-        if (remoteStatus.requiresConfirmation) {return 'legacy_unverified';}
-
-        // 2. 检查本地时间
-        const localTs = Number(localSnapshot.meta.lastModified) || 0;
-
-        // 如果是本机刚上传的，忽略 (防回环)
-        // 旧逻辑：通过 deviceId 检查
-        // 新逻辑：通过严格时间戳检查 (remote > local)
-        // 如果 remote == local，说明是已同步状态，返回 synced
-        // 因此不需要特殊的 deviceId 检查
-
-        // 3. 比较
-        if (remoteStatus.timestamp > localTs) {
-            Logger.info(MODULE, `Remote is newer (${remoteStatus.timestamp} > ${localTs}), downloading...`);
-            const result = await this.download(chatId, undefined, localSnapshot);
+        const remote = await this.getRemoteStatus(chatId);
+        if (state.cancelled || (!allowUpload && !this.autoSyncEnabled())) {return 'ignored';}
+        if (remote.error) {return 'error';}
+        if (remote.requiresConfirmation) {return 'legacy_unverified';}
+        const local = await this.readLocalState(db);
+        if (!sameVersion(before, local)) {return 'conflict';}
+        const remoteVersion = { timestamp: remote.timestamp, revision: remote.revision || '' };
+        if (remote.exists && sameVersion(local, remoteVersion)) {
+            await db.meta.put({ key: '_sync', value: { timestamp: local.timestamp, revision: local.revision, syncedAt: local.acknowledged?.syncedAt || Date.now() } });
+            state.dirty = false;
+            state.failures = 0;
+            return 'synced';
+        }
+        if (remote.exists && remote.timestamp === local.timestamp) {return 'conflict';}
+        if (remote.exists && local.acknowledged && !sameVersion(local, local.acknowledged) && !sameVersion(remoteVersion, local.acknowledged)) {return 'conflict';}
+        if (remote.exists && remote.timestamp > local.timestamp) {
+            const snapshot = await exportChatData(db);
+            if (!sameVersion(local, versionOf(snapshot.meta))) {return 'conflict';}
+            const result = await this.performDownload(chatId, state, undefined, snapshot);
             return result === 'success' ? 'downloaded' : result === 'conflict' || result === 'synced' ? result : 'error';
         }
-            // 本地更新，等待 debounce 上传
-            return 'synced';
-        
+        if (!allowUpload) {return remote.exists ? 'synced' : 'ignored';}
+        if (!remote.exists && !local.timestamp) {return 'ignored';}
+        return await this.performUpload(chatId, state, true) ? 'uploaded' : 'error';
     }
 }
 

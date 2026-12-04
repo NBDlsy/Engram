@@ -5,9 +5,10 @@
  * Each chat_id gets its own isolated IndexedDB database.
  */
 
-import type { Table, Transaction } from 'dexie';
+import type { Table } from 'dexie';
 import Dexie from 'dexie';
 import type { EntityNode, EventNode } from './types/graph';
+import { generateShortUUID } from '@/core/utils';
 
 /**
  * 每个聊天的元数据存储
@@ -48,31 +49,57 @@ export class ChatDatabase extends Dexie {
             meta: 'key'
         });
 
-        // 同一事务只登记一次；回滚和导入都不能把旧数据标记为新版本上传。
-        const trackedTransactions = new WeakSet<Transaction>();
-        const handleChange = (transaction: Transaction) => {
-            if (syncService.isImportingChat(this.chatId) || trackedTransactions.has(transaction)) {return;}
-            trackedTransactions.add(transaction);
-            transaction.on('complete', () => this.updateLastModified());
-        };
-
-        this.events.hook('creating', (_key, _object, transaction) => handleChange(transaction));
-        this.events.hook('updating', (_changes, _key, _object, transaction) => handleChange(transaction));
-        this.events.hook('deleting', (_key, _object, transaction) => handleChange(transaction));
-
-        this.entities.hook('creating', (_key, _object, transaction) => handleChange(transaction));
-        this.entities.hook('updating', (_changes, _key, _object, transaction) => handleChange(transaction));
-        this.entities.hook('deleting', (_key, _object, transaction) => handleChange(transaction));
+        // 把版本与内容写入同一事务，其他标签页也能立即识别修改；回滚时一起撤销。
+        // 只增加已有 meta 表的事务范围，不修改数据库 schema。
+        const scheduledTransactions = new WeakSet<object>();
+        this.use({
+            stack: 'dbcore',
+            name: 'EngramSyncRevision',
+            create: down => ({
+                ...down,
+                transaction: (stores, mode, options) => down.transaction(
+                    mode === 'readwrite' ? [...new Set([...stores, 'meta'])] : stores, mode, options,
+                ),
+                table: name => {
+                    const table = down.table(name);
+                    return {
+                        ...table,
+                        mutate: async request => {
+                            const result = await table.mutate(request);
+                            const changesContent = name !== 'meta' || request.type === 'deleteRange' ||
+                                (request.type === 'delete' ? request.keys : request.values.map(value => value.key))
+                                    .some(key => !['_sync', 'syncRevision', 'lastModified'].includes(key));
+                            const requestedCount = request.type === 'deleteRange' ? 1 : request.type === 'delete' ? request.keys.length : request.values.length;
+                            if (!changesContent || result.numFailures >= requestedCount || syncService.isImportingChat(this.chatId)) {return result;}
+                            const meta = down.table('meta');
+                            const previous = await meta.get({ trans: request.trans, key: 'lastModified' });
+                            const version = await meta.mutate({
+                                type: 'put', trans: request.trans,
+                                values: [
+                                    { key: 'syncRevision', value: generateShortUUID('sync_', 20) },
+                                    { key: 'lastModified', value: Math.max(Date.now(), (Number(previous?.value) || 0) + 1) },
+                                ],
+                            });
+                            if (version.numFailures) {request.trans.abort(); throw new Error('同步版本写入失败');}
+                            if (!scheduledTransactions.has(request.trans)) {
+                                scheduledTransactions.add(request.trans);
+                                const transaction = request.trans as unknown as IDBTransaction;
+                                transaction.addEventListener('complete', () => this.scheduleCommittedUpload(), { once: true });
+                            }
+                            return result;
+                        },
+                    };
+                },
+            }),
+        });
     }
 
     private lastUpdateTimer: any = null;
 
     /**
-     * 更新最后修改时间并调度上传
-     * V0.9.11: 增强导入期间的保护
-     * V1.4.6: 优化为防抖宏任务，避免 P0/P1 合规性问题
+     * 合并事务提交后的上传调度；版本已与数据一起写入。
      */
-    private updateLastModified() {
+    private scheduleCommittedUpload() {
         // 检查导入锁 - 如果正在导入，完全跳过
         if (syncService.isImportingChat(this.chatId)) {
             return;
@@ -89,18 +116,14 @@ export class ChatDatabase extends Dexie {
                 return;
             }
 
-            // 使用 ignoreTransaction 显式脱离当前潜在的 Hooks 事务
-            // 防止在只读或特定表的事务中试图写入 meta 表导致 DEXIE 报错喵~
-            Dexie.ignoreTransaction(async () => {
-                try {
-                    await this.meta.put({ key: 'lastModified', value: Date.now() });
-                    // 调度同步 (SyncService 内部已有防抖)
-                    syncService.scheduleUpload(this.chatId);
-                } catch (error) {
-                    Logger.error(MODULE, '异步更新 lastModified 失败', error);
-                }
-            });
+            if (this.isOpen()) {syncService.scheduleUpload(this.chatId);}
         }, 500);
+    }
+
+    override close(): void {
+        clearTimeout(this.lastUpdateTimer);
+        this.lastUpdateTimer = null;
+        super.close();
     }
 }
 
@@ -121,7 +144,8 @@ export async function exportChatData(db: ChatDatabase): Promise<ChatDataDump> {
         const events = await db.events.toArray();
         const entities = await db.entities.toArray();
         const metaArr = await db.meta.toArray();
-        const meta = Object.fromEntries(metaArr.map(({ key, value }) => [key, value]));
+        // 本机上传确认不进入远端文件，也不参与内容快照比较。
+        const meta = Object.fromEntries(metaArr.filter(({ key }) => key !== '_sync').map(({ key, value }) => [key, value]));
 
         // 元数据保持在文件头部，兼容同步状态的流式读取。
         return { meta: { ...meta, chatId: db.name.slice('Engram_'.length) }, entities, events };
@@ -151,7 +175,7 @@ export async function importChatData(db: ChatDatabase, data: ChatDataDump, expec
         await db.entities.bulkAdd(data.entities);
 
         // 转换 meta 因为它是一个 KV 表
-        const metaEntries = Object.entries(data.meta || {}).map(([key, value]) => ({ key, value }));
+        const metaEntries = Object.entries(data.meta || {}).filter(([key]) => key !== '_sync').map(([key, value]) => ({ key, value }));
         await db.meta.bulkAdd(metaEntries);
     });
 }
@@ -204,6 +228,7 @@ export function tryGetDbForChat(chatId: string): ChatDatabase | null {
  * 删除整个聊天的数据库
  */
 export async function deleteDatabase(chatId: string): Promise<void> {
+    await syncService.cancelSync(chatId, true);
     closeDb(chatId);
     await Dexie.delete(`Engram_${chatId}`);
     Logger.info(MODULE, `Deleted database for chat: ${chatId}`);
@@ -231,7 +256,7 @@ export async function listAllChatIds(): Promise<string[]> {
 export async function deleteAllDatabases(): Promise<number> {
     const dbNames = await listAllDatabases();
     for (const name of dbNames) {
-        await Dexie.delete(name);
+        await deleteDatabase(name.slice('Engram_'.length));
     }
     dbCache.clear();
     Logger.warn(MODULE, `Deleted ${dbNames.length} databases`);

@@ -46,6 +46,7 @@ const server = createServer((req, res) => {
         const nested = url.searchParams.has('nested');
         const stalled = url.searchParams.has('stalled');
         const memory = url.searchParams.has('memory');
+        const sync = url.searchParams.has('sync');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
         const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
         const styleFile = url.searchParams.has('legacy') ? 'dist/style.css' : manifest.css;
@@ -59,13 +60,34 @@ const server = createServer((req, res) => {
             addEventListener('unhandledrejection', event => window.__errors.push(event.reason?.stack || String(event.reason)));
             const eventSource = { on(){}, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
-                chat: [], characters: [], characterId: null, chatId: ${memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                chat: [], characters: [], characterId: null, chatId: ${sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
+                extensionSettings: ${sync ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: true, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
             window.toastr = { info(){}, error(){}, warning(){}, success(){} };
             window.$ = window.jQuery = () => ({ on(){}, off(){}, trigger(){} });
+            ${sync ? `
+            window.__syncFiles = {};
+            window.__syncUploads = 0;
+            window.__syncReject = false;
+            const nativeFetch = window.fetch.bind(window);
+            window.fetch = async (input, init) => {
+                const path = new URL(String(input), location.href).pathname;
+                if (path === '/api/files/upload') {
+                    window.__syncUploads++;
+                    if (window.__syncReject) {return new Response(null, { status: 503 });}
+                    const body = JSON.parse(init.body);
+                    const bytes = Uint8Array.from(atob(body.data), char => char.charCodeAt(0));
+                    window.__syncFiles[body.name] = new TextDecoder().decode(bytes);
+                    return new Response('{}', { status: 200 });
+                }
+                if (path.startsWith('/user/files/')) {
+                    const content = window.__syncFiles[path.split('/').at(-1)];
+                    return new Response(content || null, { status: content ? 200 : 404 });
+                }
+                return nativeFetch(input, init);
+            };` : ''}
             ${stalled ? `window.TavernHelper = {
                 getGlobalWorldbookNames: () => ['[Engram] Global'],
                 getWorldbookNames: () => ['[Engram] Global'],
@@ -160,6 +182,8 @@ try {
         { name: '已选中 5 条记录时仍可选中重复', query: '?memory=1', memory: true, selectedFive: true },
         { name: '旧脚本长期缓存存在时加载新版本', query: '?memory=1&cached=1', memory: true, cached: true },
         { name: '旧清单固定入口转发到新版本', query: '?memory=1&legacy=1', memory: true },
+        { name: '同步设置、立即同步去重与失败恢复', query: '?sync=1', sync: true },
+        { name: '窄屏同步设置与手动上传', query: '?sync=1', sync: true, mobile: true },
     ];
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
@@ -186,6 +210,71 @@ try {
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
+            if (scenario.sync) {
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '数据管理')`);
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据管理').click()`);
+                await waitFor(`!!document.getElementById('engram-sync-interval')`);
+                assert.equal(await evaluate(`document.getElementById('engram-sync-interval').value`), '60', '旧配置默认 1 分钟');
+                // 启用自动同步后可选择间隔；测试中随后关闭，避免后台定时器干扰。
+                await evaluate(`(() => {
+                    const heading = Array.from(document.querySelectorAll('span')).find(element => element.textContent === '自动同步');
+                    heading.parentElement.parentElement.querySelector('button[role="switch"]').click();
+                })()`);
+                await waitFor(`!document.getElementById('engram-sync-interval').disabled`);
+                await evaluate(`(() => {
+                    const select = document.getElementById('engram-sync-interval');
+                    select.value = '300'; select.dispatchEvent(new Event('change', { bubbles: true }));
+                    select.scrollIntoView({ block: 'center' });
+                })()`);
+                await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.syncConfig.uploadInterval === 300`);
+                assert.ok(await evaluate(`(() => {
+                    const rect = document.getElementById('engram-sync-interval').getBoundingClientRect();
+                    return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1;
+                })()`), '上传间隔应在可视区域');
+                await evaluate(`(() => {
+                    const heading = Array.from(document.querySelectorAll('span')).find(element => element.textContent === '自动同步');
+                    heading.parentElement.parentElement.querySelector('button[role="switch"]').click();
+                })()`);
+                await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.syncConfig.autoSync === false`);
+                const updateMemory = async (summary, revision) => evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction(['events', 'meta'], 'readwrite');
+                        tx.objectStore('events').put({
+                            id: 'sync-event', summary: ${JSON.stringify(summary)}, timestamp: 1, level: 0,
+                            is_archived: false, is_embedded: false, significance_score: 0.5,
+                            source_range: { start_index: 1, end_index: 10 },
+                            structured_kv: { event: '测试', time_anchor: '', role: [], location: [], logic: [], causality: '' },
+                        });
+                        tx.objectStore('meta').put({ key: 'lastModified', value: Date.now() });
+                        tx.objectStore('meta').put({ key: 'syncRevision', value: ${JSON.stringify(revision)} });
+                        tx.oncomplete = () => { db.close(); resolve(true); };
+                        tx.onerror = () => { db.close(); reject(tx.error); };
+                    };
+                })`);
+                await updateMemory('浏览器同步初始内容', 'browser-first');
+                await waitFor(`document.querySelector('[aria-label="当前聊天同步状态"]').textContent.includes('待同步')`);
+                const clickSync = () => evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '立即同步').click()`);
+                await clickSync();
+                await waitFor(`window.__syncUploads === 1 && document.body.innerText.includes('已上传至服务端')`);
+                await waitFor(`document.querySelector('[aria-label="当前聊天同步状态"]').textContent.includes('当前修改已同步')`);
+                await clickSync();
+                await waitFor(`document.body.innerText.includes('无需同步')`);
+                assert.equal(await evaluate('window.__syncUploads'), 1, '重复点击不能重传');
+                await updateMemory('失败后保留并重试的内容', 'browser-second');
+                await evaluate('window.__syncReject = true');
+                await clickSync();
+                await waitFor(`document.body.innerText.includes('同步失败')`);
+                assert.equal(await evaluate('window.__syncUploads'), 4, '失败最多重试三次');
+                await waitFor(`document.querySelector('[aria-label="当前聊天同步状态"]').textContent.includes('上传未完成')`);
+                await evaluate('window.__syncReject = false');
+                await clickSync();
+                await waitFor(`window.__syncUploads === 5 && document.body.innerText.includes('已上传至服务端')`);
+                assert.equal(await evaluate(`JSON.parse(Object.values(window.__syncFiles)[0]).events[0].summary`), '失败后保留并重试的内容');
+                assert.deepEqual(await evaluate('window.__errors'), [], '同步操作不得产生未处理异常');
+            }
             if (scenario.memory) {
                 await waitFor("document.querySelector('button[title^=\"选中来源楼层\"]')?.disabled === false");
                 // 等待面板入场动画结束，验证用户可以真正点击，而不只是 DOM 已存在。

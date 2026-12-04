@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Dexie from 'dexie';
 import { SettingsManager } from '@/config/settings';
-import { exportChatData, getDbForChat } from '@/data/db';
+import { deleteDatabase, exportChatData, getDbForChat } from '@/data/db';
 import { getLegacySyncFileName, getSyncFileName } from '@/data/sync/SyncFile';
 import { syncService } from '@/data/sync/SyncService';
 
@@ -104,6 +105,390 @@ beforeEach(() => {
     );
 });
 
+function uploadCount() {
+    return vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/files/upload').length;
+}
+
+describe('同步频率、任务合并与可靠性', () => {
+    it.each([undefined, 30, 60, 300, 0, -1, 500, NaN])('自动上传间隔兼容旧配置和无效值：%s', async interval => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true, uploadInterval: interval };
+        await db.events.update(`event-${chatId}`, { summary: '等待合并上传' });
+        await vi.advanceTimersByTimeAsync(600);
+        const seconds = interval && interval >= 30 && interval <= 300 ? interval : 60;
+        await vi.advanceTimersByTimeAsync(seconds * 1000 - 1000);
+        expect(uploadCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(1000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+        await vi.waitFor(async () => expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(false));
+    });
+
+    it('连续写入不会重置合并窗口，上传最新内容且不重复上传', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        for (let i = 0; i < 6; i++) {
+            await db.events.update(`event-${chatId}`, { summary: `第 ${i} 次修改` });
+            await vi.advanceTimersByTimeAsync(10_000);
+        }
+        expect(uploadCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(1000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0].summary).toBe('第 5 次修改');
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('20 个并发上传合并为一个请求，确认记录不进入同步文件', async () => {
+        const db = await seed(chatId);
+        expect(await Promise.all(Array.from({ length: 20 }, () => syncService.upload(chatId)))).toEqual(Array(20).fill(true));
+        expect(uploadCount()).toBe(1);
+        expect((await db.meta.get('_sync'))?.value).toBeDefined();
+        expect((await exportChatData(db)).meta._sync).toBeUndefined();
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).meta._sync).toBeUndefined();
+        expect(await syncService.getChatSyncStatus(chatId)).toMatchObject({ pending: false, uploading: false, failed: false });
+    });
+
+    it('已上传版本的自动调度不重新导出，也不再发网络请求', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await syncService.upload(chatId);
+        const eventsRead = vi.spyOn(db.events, 'toArray');
+        const entitiesRead = vi.spyOn(db.entities, 'toArray');
+        vi.mocked(fetch).mockClear();
+        syncService.scheduleUpload(chatId);
+        await vi.advanceTimersByTimeAsync(61_000);
+        expect(eventsRead).not.toHaveBeenCalled();
+        expect(entitiesRead).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('上传中的修改保留待同步状态，间隔到期后只上传最新版本', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        const original = vi.mocked(fetch).getMockImplementation()!;
+        let release!: () => void;
+        let enter!: () => void;
+        const entered = new Promise<void>(resolve => {enter = resolve;});
+        const gate = new Promise<void>(resolve => {release = resolve;});
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+            if (input === '/api/files/upload' && uploadCount() === 1) {enter(); await gate;}
+            return original(input, init);
+        });
+        const first = syncService.upload(chatId);
+        await entered;
+        expect((await syncService.getChatSyncStatus(chatId)).uploading).toBe(true);
+        for (let i = 0; i < 5; i++) {await db.events.update(`event-${chatId}`, { summary: `上传期间的修改 ${i}` });}
+        await vi.advanceTimersByTimeAsync(600);
+        release();
+        expect(await first).toBe(true);
+        expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(true);
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0].summary).toBe('本地内容');
+        await vi.advanceTimersByTimeAsync(58_000);
+        expect(uploadCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(2000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(2));
+        await vi.waitFor(async () => expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(false));
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0].summary).toBe('上传期间的修改 4');
+    });
+
+    it('手动上传排在旧上传之后，会发送期间产生的新版本', async () => {
+        const db = await seed(chatId);
+        const original = vi.mocked(fetch).getMockImplementation()!;
+        let release!: () => void;
+        let enter!: () => void;
+        const entered = new Promise<void>(resolve => {enter = resolve;});
+        const gate = new Promise<void>(resolve => {release = resolve;});
+        vi.mocked(fetch).mockImplementation(async (input, init) => {
+            if (input === '/api/files/upload' && uploadCount() === 1) {enter(); await gate;}
+            return original(input, init);
+        });
+        const first = syncService.upload(chatId);
+        await entered;
+        await db.events.update(`event-${chatId}`, { summary: '第二版' });
+        const second = syncService.upload(chatId);
+        expect(uploadCount()).toBe(1);
+        release();
+        expect(await Promise.all([first, second])).toEqual([true, true]);
+        expect(uploadCount()).toBe(2);
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0].summary).toBe('第二版');
+    });
+
+    it('失败不能确认版本，无新修改也可以重试成功', async () => {
+        const db = await seed(chatId);
+        const original = vi.mocked(fetch).getMockImplementation()!;
+        vi.mocked(fetch).mockImplementation(async (input, init) => input === '/api/files/upload'
+            ? new Response(null, { status: 503 }) : original(input, init));
+        const pending = syncService.upload(chatId);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+        await vi.advanceTimersByTimeAsync(3500);
+        expect(await pending).toBe(false);
+        expect((await db.meta.get('_sync'))?.value).toBeUndefined();
+        expect(await syncService.getChatSyncStatus(chatId)).toMatchObject({ pending: true, failed: true });
+        vi.mocked(fetch).mockImplementation(original);
+        expect(await syncService.upload(chatId, false)).toBe(true);
+        expect(await syncService.getChatSyncStatus(chatId)).toMatchObject({ pending: false, failed: false });
+    });
+
+    it('自动上传失败按退避间隔重试，期间不会连续轰炸服务端', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        const original = vi.mocked(fetch).getMockImplementation()!;
+        vi.mocked(fetch).mockImplementation(async (input, init) => input === '/api/files/upload'
+            ? new Response(null, { status: 503 }) : original(input, init));
+        await db.events.update(`event-${chatId}`, { summary: '离线时的修改' });
+        await vi.advanceTimersByTimeAsync(61_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+        await vi.advanceTimersByTimeAsync(3500);
+        await vi.waitFor(async () => expect((await syncService.getChatSyncStatus(chatId)).failed).toBe(true));
+        expect(uploadCount()).toBe(3);
+        vi.mocked(fetch).mockImplementation(original);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(uploadCount()).toBe(3);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(4));
+        await vi.waitFor(async () => expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(false));
+    });
+
+    it('恢复丢失备份的强制上传失败时，旧确认记录不能阻止自动重试', async () => {
+        await seed(chatId);
+        await syncService.upload(chatId);
+        files.clear();
+        settings.syncConfig = { enabled: true, autoSync: true };
+        const original = vi.mocked(fetch).getMockImplementation()!;
+        vi.mocked(fetch).mockImplementation(async (input, init) => input === '/api/files/upload'
+            ? new Response(null, { status: 503 }) : original(input, init));
+        const pending = syncService.upload(chatId);
+        await vi.waitFor(() => expect(uploadCount()).toBe(2));
+        await vi.advanceTimersByTimeAsync(3500);
+        expect(await pending).toBe(false);
+        expect(await syncService.getChatSyncStatus(chatId)).toMatchObject({ pending: true, failed: true });
+        vi.mocked(fetch).mockImplementation(original);
+        await vi.advanceTimersByTimeAsync(120_000);
+        await vi.waitFor(() => expect(files.has(getSyncFileName(chatId))).toBe(true));
+        await vi.waitFor(async () => expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(false));
+        expect(uploadCount()).toBe(5);
+    });
+
+    it('关闭自动同步取消排队，重新启用后恢复待同步修改', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await db.events.update(`event-${chatId}`, { summary: '待同步' });
+        await vi.advanceTimersByTimeAsync(600);
+        SettingsManager.set('syncConfig', { enabled: true, autoSync: false });
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(uploadCount()).toBe(0);
+        expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(true);
+        SettingsManager.set('syncConfig', { enabled: true, autoSync: true });
+        await vi.advanceTimersByTimeAsync(61_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+    });
+
+    it('修改无关设置不会推迟自动上传', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await db.events.update(`event-${chatId}`, { summary: '不能被界面设置推迟' });
+        await vi.advanceTimersByTimeAsync(600);
+        for (let i = 0; i < 5; i++) {
+            await vi.advanceTimersByTimeAsync(10_000);
+            SettingsManager.set('theme', `theme-${i}`);
+        }
+        await vi.advanceTimersByTimeAsync(11_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+    });
+
+    it('立即同步绕过间隔，远端无备份时建立备份，重复点击不重传', async () => {
+        await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true, uploadInterval: 300 };
+        syncService.scheduleUpload(chatId);
+        expect(await syncService.autoSync(chatId)).toBe('uploaded');
+        expect(await syncService.autoSync(chatId)).toBe('synced');
+        expect(uploadCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(301_000);
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('未启用自动同步仍允许手动立即同步', async () => {
+        await seed(chatId);
+        expect(await syncService.autoSync(chatId)).toBe('uploaded');
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('空库且远端无备份时不上传空文件', async () => {
+        expect(await syncService.autoSync(chatId)).toBe('ignored');
+        expect(uploadCount()).toBe(0);
+    });
+
+    it('无需下载的状态检查不读取事件和实体全表', async () => {
+        const db = await seed(chatId);
+        files.set(getSyncFileName(chatId), JSON.stringify(await exportChatData(db)));
+        const eventsRead = vi.spyOn(db.events, 'toArray');
+        const entitiesRead = vi.spyOn(db.entities, 'toArray');
+        expect(await syncService.autoSync(chatId)).toBe('synced');
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await syncService.autoSyncDownload(chatId);
+        expect(eventsRead).not.toHaveBeenCalled();
+        expect(entitiesRead).not.toHaveBeenCalled();
+        expect(uploadCount()).toBe(0);
+    });
+
+    it('检查远端期间另一标签页修改本地，返回冲突且不导出全库', async () => {
+        const db = await seed(chatId);
+        const eventsRead = vi.spyOn(db.events, 'toArray');
+        let release!: (status: { exists: boolean; timestamp: number }) => void;
+        let enter!: () => void;
+        const entered = new Promise<void>(resolve => {enter = resolve;});
+        vi.spyOn(syncService, 'getRemoteStatus').mockImplementationOnce(() => {
+            enter(); return new Promise(resolve => {release = resolve;});
+        });
+        const pending = syncService.autoSync(chatId);
+        await entered;
+        const otherTab = new (db.constructor as typeof import('@/data/db').ChatDatabase)(chatId);
+        await otherTab.events.update(`event-${chatId}`, { summary: '另一标签页刚提交' });
+        otherTab.close();
+        release({ exists: true, timestamp: 2000 });
+        expect(await pending).toBe('conflict');
+        expect(eventsRead).not.toHaveBeenCalled();
+        expect(uploadCount()).toBe(0);
+        expect((await db.events.get(`event-${chatId}`))?.summary).toBe('另一标签页刚提交');
+    });
+
+    it('远端读取失败不会当成无备份并覆盖服务端', async () => {
+        await seed(chatId);
+        vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 500 }));
+        expect(await syncService.autoSync(chatId)).toBe('error');
+        expect(uploadCount()).toBe(0);
+    });
+
+    it('本地和远端同时修改时保留双方数据，自动上传也不得覆盖', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await syncService.upload(chatId);
+        await db.events.update(`event-${chatId}`, { summary: '本地新版本' });
+        const localTimestamp = Number((await db.meta.get('lastModified'))!.value);
+        const remote = JSON.stringify({ events: [event('remote', '远端新版本')], entities: [], meta: { chatId, lastModified: localTimestamp + 100, syncRevision: 'remote-change' } });
+        files.set(getSyncFileName(chatId), remote);
+        expect(await syncService.autoSync(chatId)).toBe('conflict');
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(uploadCount()).toBe(1);
+        expect(files.get(getSyncFileName(chatId))).toBe(remote);
+        expect((await db.events.get(`event-${chatId}`))?.summary).toBe('本地新版本');
+    });
+
+    it('已同步的本地库可以下载远端新版本，导入不触发回传', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await syncService.upload(chatId);
+        files.set(getSyncFileName(chatId), JSON.stringify({ events: [event('remote', '远端更新')], entities: [], meta: { chatId, lastModified: 2000, syncRevision: 'remote-change' } }));
+        expect(await syncService.autoSync(chatId)).toBe('downloaded');
+        expect((await db.events.get('remote'))?.summary).toBe('远端更新');
+        expect((await db.meta.get('lastModified'))?.value).toBe(2000);
+        expect((await syncService.getChatSyncStatus(chatId)).pending).toBe(false);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('重新加载调度状态后仍能从本地确认记录识别待同步数据', async () => {
+        const db = await seed(chatId);
+        await syncService.upload(chatId);
+        await db.events.update(`event-${chatId}`, { summary: '未上传的数据' });
+        await vi.advanceTimersByTimeAsync(600);
+        await syncService.cancelSync(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await syncService.autoSyncDownload(chatId);
+        await vi.advanceTimersByTimeAsync(61_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(2));
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0].summary).toBe('未上传的数据');
+    });
+
+    it('仅修改进度元数据也生成版本并自动上传', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await db.meta.put({ key: 'scope_state', value: { last_summarized_floor: 88 } });
+        expect((await db.meta.get('syncRevision'))?.value).toBeTruthy();
+        await vi.advanceTimersByTimeAsync(61_000);
+        await vi.waitFor(() => expect(uploadCount()).toBe(1));
+        expect(JSON.parse(files.get(getSyncFileName(chatId))!).meta.scope_state.last_summarized_floor).toBe(88);
+    });
+
+    it('事务回滚也撤销同步版本，部分成功的批量写入仍生成版本', async () => {
+        const db = await seed(chatId);
+        await expect(db.transaction('rw', db.events, async () => {
+            await db.events.update(`event-${chatId}`, { summary: '回滚' });
+            throw new Error('rollback');
+        })).rejects.toThrow('rollback');
+        expect((await db.meta.get('lastModified'))?.value).toBe(1000);
+        expect((await db.meta.get('syncRevision'))?.value).toBeUndefined();
+        await db.transaction('rw', db.events, async () => {
+            await db.events.bulkAdd([event(`event-${chatId}`), event('partial-success')]).catch(() => undefined);
+        });
+        expect(await db.events.get('partial-success')).toBeDefined();
+        expect((await db.meta.get('syncRevision'))?.value).toBeTruthy();
+    });
+
+    it('删除有排队上传的聊天后不会重建数据库或上传空备份', async () => {
+        const db = await seed(chatId);
+        settings.syncConfig = { enabled: true, autoSync: true };
+        await db.events.update(`event-${chatId}`, { summary: '等待上传' });
+        await vi.advanceTimersByTimeAsync(600);
+        await deleteDatabase(chatId);
+        expect(await syncService.getChatSyncStatus(chatId)).toEqual({ pending: false, uploading: false, failed: false, lastSyncedAt: 0 });
+        // 初始化或焦点事件即使稍晚到达，也不能撤销用户的删除。
+        await syncService.autoSyncDownload(chatId);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await Dexie.exists(`Engram_${chatId}`)).toBe(false);
+        expect(uploadCount()).toBe(0);
+    });
+
+    it('时间戳相同但版本不同的两端不能相互覆盖', async () => {
+        await seed(chatId);
+        await syncService.upload(chatId);
+        files.set(getSyncFileName(chatId), JSON.stringify({ events: [event('other')], entities: [], meta: { chatId, lastModified: 1000, syncRevision: 'other-device' } }));
+        expect(await syncService.autoSync(chatId)).toBe('conflict');
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('浏览器共享锁参与同步操作，并发请求仍只上传一次', async () => {
+        await seed(chatId);
+        const request = vi.fn((_name: string, _options: unknown, operation: () => Promise<unknown>) => operation());
+        vi.stubGlobal('navigator', { locks: { request } });
+        expect(await Promise.all([syncService.upload(chatId), syncService.upload(chatId)])).toEqual([true, true]);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(uploadCount()).toBe(1);
+    });
+
+    it('大于 100 KB 的首个网络分块仍可只读元数据并取消后续下载', async () => {
+        const text = JSON.stringify({ meta: { chatId, lastModified: 2000 }, events: [event('large', 'x'.repeat(200_000))], entities: [] });
+        const cancel = vi.fn();
+        let offset = 0;
+        vi.mocked(fetch).mockResolvedValueOnce(new Response(new ReadableStream({
+            pull(controller) {
+                if (offset >= text.length) {controller.close(); return;}
+                controller.enqueue(new TextEncoder().encode(text.slice(offset, offset + 131072)));
+                offset += 131072;
+            },
+            cancel,
+        })));
+        expect(await syncService.getRemoteStatus(chatId)).toEqual({ exists: true, timestamp: 2000 });
+        expect(cancel).toHaveBeenCalledOnce();
+    });
+
+    it('删除正在上传的聊天会取消请求，不能写回确认记录或重建库', async () => {
+        await seed(chatId);
+        let enter!: () => void;
+        const entered = new Promise<void>(resolve => {enter = resolve;});
+        vi.mocked(fetch).mockImplementationOnce((_input, init) => {
+            enter();
+            return new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+        });
+        const pending = syncService.upload(chatId);
+        await entered;
+        await deleteDatabase(chatId);
+        expect(await pending).toBe(false);
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await Dexie.exists(`Engram_${chatId}`)).toBe(false);
+    });
+});
+
 afterEach(() => {
     settings.syncConfig = { enabled: false, autoSync: false };
     vi.clearAllTimers();
@@ -126,17 +511,18 @@ describe('同步数据隔离、旧文件兼容与大文件', () => {
         });
         const pending = syncService[method](chatId);
         await entered;
-        // 模拟另一个标签页写入，且仍在 lastModified 的 500ms 防抖窗口内。
+        // 模拟另一个标签页写入，上传调度仍在 500ms 防抖窗口内，但版本已原子提交。
         const otherTab = new (db.constructor as typeof import('@/data/db').ChatDatabase)(chatId);
         await otherTab.events.add(event('new-local'));
         otherTab.close();
-        expect((await db.meta.get('lastModified'))?.value).toBe(1000);
+        const localTimestamp = (await db.meta.get('lastModified'))?.value;
+        expect(localTimestamp).not.toBe(1000);
         finish(streamed(JSON.stringify({ events: [event('remote')], entities: [], meta: { chatId, lastModified: 2000 } })));
         const result = await pending;
         if (method !== 'autoSyncDownload') {expect(result).toBe('conflict');}
         expect(await db.events.get('new-local')).toBeDefined();
         expect(await db.events.get('remote')).toBeUndefined();
-        expect((await db.meta.get('lastModified'))?.value).toBe(1000);
+        expect((await db.meta.get('lastModified'))?.value).toBe(localTimestamp);
     });
 
     it('覆盖检查同时保护实体和进度元数据', async () => {
@@ -306,7 +692,7 @@ describe('同步数据隔离、旧文件兼容与大文件', () => {
             await vi.advanceTimersByTimeAsync(600);
             await vi.waitFor(() => expect(schedule).toHaveBeenCalledWith(chatId));
             expect((await db.meta.get('lastModified'))?.value).not.toBe(1000);
-            await vi.advanceTimersByTimeAsync(3100);
+            await vi.advanceTimersByTimeAsync(60_100);
             await vi.waitFor(() => expect(files.has(getSyncFileName(chatId))).toBe(true));
             expect(JSON.parse(files.get(getSyncFileName(chatId))!).events[0]).toMatchObject(updates);
         },

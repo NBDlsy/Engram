@@ -33,6 +33,7 @@ export interface EngramSettings {
     syncConfig: {
         enabled: boolean;  // 总开关：是否启用同步功能
         autoSync: boolean; // 是否在数据变动时自动上传
+        uploadInterval?: number; // 自动上传间隔（秒）；旧配置默认 60 秒
     };
     statistics: {
         firstUseAt: number | null; // 首次使用时间戳
@@ -75,6 +76,7 @@ const defaultSettings: EngramSettings = Object.freeze({
     syncConfig: {
         enabled: false, // 默认关闭（Beta功能）
         autoSync: true, // 启用后默认开启自动同步
+        uploadInterval: 60,
     },
     statistics: {
         activeDays: [],
