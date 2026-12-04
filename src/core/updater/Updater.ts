@@ -13,11 +13,12 @@ import { notificationService } from "@/ui/services/NotificationService";
 import manifest from '../../../manifest.json';
 declare const __COMMIT_HASH__: string;
 
-/** GitHub 仓库配置 */
+/** 更新来源与扩展清单一致，避免分支仓库继续检查旧项目的版本。 */
+const [repositoryOwner, repositoryName] = new URL(manifest.homePage).pathname.replace(/\.git\/?$/, '').split('/').filter(Boolean);
 const REPO_CONFIG = {
     branch: 'master',
-    owner: 'shiyue137mh-netizen',
-    repo: 'Engram', 
+    owner: repositoryOwner,
+    repo: repositoryName,
 };
 
 /** 当前开发版本 */
@@ -92,7 +93,7 @@ export class UpdateService {
         try {
             // 尝试从 GitHub API 获取最新的 commit hash
             const url = `https://api.github.com/repos/${REPO_CONFIG.owner}/${REPO_CONFIG.repo}/commits/${REPO_CONFIG.branch}`;
-            const response = await fetch(url);
+            const response = await fetch(url, { cache: 'no-cache' });
             if (response.ok) {
                 const data = await response.json();
                 cachedLatestHash = data.sha?.slice(0, 7) || null;
@@ -181,7 +182,7 @@ export class UpdateService {
 
         try {
             const url = `https://raw.githubusercontent.com/${REPO_CONFIG.owner}/${REPO_CONFIG.repo}/${REPO_CONFIG.branch}/manifest.json`;
-            const response = await fetch(url);
+            const response = await fetch(url, { cache: 'no-cache' });
 
             if (!response.ok) {
                 return null;
@@ -239,7 +240,7 @@ export class UpdateService {
 
         try {
             const url = `https://raw.githubusercontent.com/${REPO_CONFIG.owner}/${REPO_CONFIG.repo}/${REPO_CONFIG.branch}/CHANGELOG.md`;
-            const response = await fetch(url);
+            const response = await fetch(url, { cache: 'no-cache' });
 
             if (!response.ok) {
                 console.warn('[Engram] UpdateService: 获取更新日志失败', response.status);

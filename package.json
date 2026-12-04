@@ -1,6 +1,11 @@
 {
     "name": "engram",
-    "version": "1.5.5",
+    "version": "1.5.6",
+    "homepage": "https://github.com/NBDlsy/Engram",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/NBDlsy/Engram.git"
+    },
     "description": "Graph RAG 记忆操作系统 for SillyTavern",
     "type": "module",
     "main": "src/index.tsx",

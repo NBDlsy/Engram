@@ -32,7 +32,7 @@ const server = createServer((req, res) => {
         const stalled = url.searchParams.has('stalled');
         const memory = url.searchParams.has('memory');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(`<!doctype html><html><head><link rel="stylesheet" href="${assetBase + manifest.css}"></head><body>
+        res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${assetBase + manifest.css}"></head><body>
             <div id="host-ui">${delayed ? '' : hostMarkup(nested)}</div>
             <script>
             window.__errors = [];
@@ -138,10 +138,15 @@ try {
         { name: '延迟界面与世界书等待同时发生', query: '?delayed=1&stalled=1' },
         { name: '宿主界面重绘', query: '', redraw: true },
         { name: '列表选中重复并批量删除', query: '?memory=1', memory: true },
+        { name: '窄屏显示选中重复文字并可清理', query: '?memory=1', memory: true, mobile: true },
     ];
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
         try {
+            await call('Emulation.setDeviceMetricsOverride', {
+                width: scenario.mobile ? 390 : 1280, height: scenario.mobile ? 844 : 900,
+                deviceScaleFactor: 1, mobile: Boolean(scenario.mobile),
+            });
             const run = String(index);
             const separator = scenario.query ? '&' : '?';
             await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/${scenario.query}${separator}run=${run}` });
@@ -156,6 +161,24 @@ try {
             await waitFor("!!document.getElementById('engram-panel-root')");
             if (scenario.memory) {
                 await waitFor("document.querySelector('button[title^=\"选中来源楼层\"]')?.disabled === false");
+                // 等待面板入场动画结束，验证用户可以真正点击，而不只是 DOM 已存在。
+                await waitFor(`(() => {
+                    const element = document.querySelector('button[aria-label="选中重复"]');
+                    const rect = element?.getBoundingClientRect();
+                    return rect && rect.width > 0 && rect.height > 0 && rect.left >= -1 && rect.right <= innerWidth + 1 &&
+                        element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+                })()`);
+                const button = await evaluate(`(() => {
+                    const element = document.querySelector('button[aria-label="选中重复"]');
+                    const rect = element.getBoundingClientRect();
+                    return { text: element.innerText.trim(), visible: rect.width > 0 && rect.height > 0 && rect.left >= -1 && rect.right <= innerWidth + 1, narrow: innerWidth < 768, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+                })()`);
+                assert.equal(button.text, '选中重复');
+                assert.equal(button.visible, true, '按钮必须位于可视区域');
+                assert.equal(button.narrow, Boolean(scenario.mobile));
+                if (!scenario.mobile) {
+                    assert.ok(await evaluate(`document.body.innerText.includes(${JSON.stringify(`v${manifest.version}`)})`), '页面必须显示实际构建版本');
+                }
                 await evaluate(`new Promise((resolve, reject) => {
                     const request = indexedDB.open('Engram_browser-dedup');
                     request.onerror = () => reject(request.error);
@@ -176,10 +199,11 @@ try {
                         tx.onerror = () => { db.close(); reject(tx.error); };
                     };
                 })`);
-                await evaluate(`document.querySelector('button[title^="选中来源楼层"]').click()`);
-                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.includes('删除 (1)'))`);
-                await evaluate(`window.confirm = () => true; Array.from(document.querySelectorAll('button')).find(button => button.textContent.includes('删除 (1)')).click()`);
-                await waitFor(`!Array.from(document.querySelectorAll('button')).some(button => button.textContent.includes('删除 (1)'))`);
+                await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: button.x, y: button.y, button: 'left', clickCount: 1 });
+                await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: button.x, y: button.y, button: 'left', clickCount: 1 });
+                await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
+                await evaluate(`window.confirm = () => true; document.querySelector('button[aria-label="删除选中项目 (1)"]').click()`);
+                await waitFor(`!document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
                 const ids = await evaluate(`new Promise((resolve, reject) => {
                     const request = indexedDB.open('Engram_browser-dedup');
                     request.onerror = () => reject(request.error);

@@ -11,6 +11,15 @@ const pkg = JSON.parse(read('package.json'));
 if (manifest.version !== pkg.version) {
     throw new Error('发布版本不一致：manifest.json 与 package.json');
 }
+const changelogVersion = /^## \[([^\]]+)\]/m.exec(read('CHANGELOG.md'))?.[1];
+if (changelogVersion !== manifest.version) {
+    throw new Error('发布版本不一致：CHANGELOG.md 首条版本与 manifest.json');
+}
+const repositoryUrl = value => value?.replace(/^git\+/, '').replace(/\.git\/?$/, '').replace(/\/$/, '');
+if (repositoryUrl(pkg.homepage) !== repositoryUrl(manifest.homePage) ||
+    repositoryUrl(pkg.repository?.url) !== repositoryUrl(manifest.homePage)) {
+    throw new Error('发布仓库不一致：manifest.json、package.json 的主页和仓库地址');
+}
 
 // 酒馆直接加载这些文件，构建成功不代表已提交的 dist 一定可加载。
 for (const file of [manifest.js, manifest.css, manifest.html, 'CHANGELOG.md']) {

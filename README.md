@@ -42,7 +42,7 @@
 1. 打开扩展管理 (Extensions) -> **安装扩展 (Install Extension)**。
 2. 在 URL 栏输入本仓库地址：
    ```
-   https://github.com/shiyue137mh-netizen/Engram
+   https://github.com/NBDlsy/Engram
    ```
 3. 点击 **获取 (Get)** 或 **安装 (Install)**。
 4. 安装完成后，刷新酒馆页面即可。
@@ -53,7 +53,7 @@
 
 ```bash
 cd SillyTavern/public/scripts/extensions/third-party/
-git clone https://github.com/shiyue137mh-netizen/Engram.git
+git clone https://github.com/NBDlsy/Engram.git
 cd Engram
 # 如果仅使用，无需 npm install/build
 ```
@@ -80,6 +80,14 @@ pnpm run dev:watch
 ```
 
 > 说明：项目已切换为 `pnpm` 工作流，建议使用 `pnpm-lock.yaml` 进行依赖锁定与安装。
+
+### 发布修改
+
+功能或修复发布时，同步更新 `package.json`、`manifest.json` 的版本号，在 `CHANGELOG.md` 顶部记录同一版本及日期，并运行 `pnpm run build` 重建 `dist/`。构建会自动检查版本、更新日志与发布入口是否一致。
+
+提交并推送发布时须包含源码、清单、更新日志和构建产物；酒馆安装更新读取远端仓库中的 `dist/`。完成后刷新酒馆，在 Engram 侧栏核对实际加载版本。
+
+更新检查和仓库链接使用 `manifest.json` 的 `homePage`，当前发布仓库为 `NBDlsy/Engram`。
 
 ---
 
