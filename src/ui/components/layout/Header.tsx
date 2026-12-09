@@ -3,6 +3,7 @@ import { CommandPalette } from '@/ui/components/overlay/CommandPalette';
 import { motion } from 'framer-motion';
 import { Menu, X } from 'lucide-react';
 import React from 'react';
+import { VERSION } from '@/constants';
 
 interface HeaderProps {
     onToggleSidebar: () => void;
@@ -42,6 +43,9 @@ const Header: React.FC<HeaderProps> = ({
 
             {/* Right: Window Controls */}
             <div className="flex items-center gap-1 md:gap-2">
+                <span data-engram-version={VERSION} title="当前运行版本" className="text-[10px] text-muted-foreground font-mono whitespace-nowrap">
+                    v{VERSION}
+                </span>
                 <CommandPalette onNavigate={onNavigate} />
                 <div className="h-4 w-[1px] bg-border mx-1" />
                 <motion.button

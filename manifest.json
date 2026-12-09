@@ -5,11 +5,11 @@
     "optional": [
         "embeddings"
     ],
-    "js": "dist/index.js",
-    "css": "dist/style.css",
+    "js": "dist/index-1.5.12.js",
+    "css": "dist/style-1.5.12.css",
     "html": "dist/index.html",
     "author": "shiyue137",
-    "version": "1.5.1",
-    "homePage": "https://github.com/shiyue137mh-netizen/Engram.git",
+    "version": "1.5.12",
+    "homePage": "https://github.com/NBDlsy/Engram.git",
     "description": "Graph RAG 记忆操作系统 - Where memories leave their trace."
 }

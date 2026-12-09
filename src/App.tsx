@@ -133,7 +133,7 @@ const App: React.FC<AppProps> = ({ onClose }) => {
                 );
             }
             case 'devlog': {
-                return <DevLog initialTab={subtab as 'runtime' | 'model'} />;
+                return <DevLog initialTab={subtab as 'runtime' | 'model' | 'recall' | 'benchmark' | undefined} />;
             }
             case 'settings': {
                 return <Settings />;

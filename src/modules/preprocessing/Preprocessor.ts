@@ -13,6 +13,7 @@ import { LogModule, Logger } from '@/core/logger';
 import { notificationService } from '@/ui/services/NotificationService';
 import type { PreprocessingConfig, PreprocessingResult } from './types';
 import { DEFAULT_PREPROCESSING_CONFIG } from './types';
+import { getCurrentChatId } from '@/integrations/tavern/core/context';
 
 
 
@@ -82,18 +83,30 @@ class Preprocessor {
             // Lazy import
             const { WorkflowEngine } = await import('@/modules/workflow/core/WorkflowEngine');
             const { createPreprocessWorkflow } = await import('@/modules/workflow/definitions/PreprocessWorkflow');
-
-            const context = await WorkflowEngine.run(createPreprocessWorkflow(), {
+            const chatId = getCurrentChatId();
+            const runWorkflow = (directoryQuery?: string) => {
+                if (this.cancelRequested || chatId !== getCurrentChatId()) {throw new Error('UserCancelled');}
+                return WorkflowEngine.run(createPreprocessWorkflow(), {
+                chatId,
                 config: {
                     logType: 'query',
                     previewEnabled: (SettingsManager.get('globalPreviewEnabled') ?? true) && (config.preview ?? true),
                     templateId: config.templateId // Log as 'query' type for ModelLogger
                 },
                 input: {
-                    text: userInput
+                    text: userInput,
+                    ...(directoryQuery ? { directoryQuery } : {})
                 },
                 trigger: 'auto'
             });
+            };
+            let context = await runWorkflow();
+            if (context.metadata.directoryLookup) {
+                Logger.info(LogModule.PREPROCESS, '目录不足，执行一次显式补查', { query: context.metadata.directoryLookup });
+                context = await runWorkflow(context.metadata.directoryLookup);
+                if (context.metadata.directoryLookup) {throw new Error('补查后仍无法确定事件，回退本地检索');}
+            }
+            if (this.cancelRequested || chatId !== getCurrentChatId()) {throw new Error('UserCancelled');}
 
             // Handle Skip to Injection
             if (context.metadata.skipToInjection) {
@@ -129,7 +142,6 @@ class Preprocessor {
             }
 
             // Construct Result (Normal Flow)
-            const {output} = context; // From UserReview -> ExtractTags -> output tag
             const query = context.extractedTags?.query || null;
             const rawOutput = context.llmResponse?.content || '';
 
@@ -140,8 +152,16 @@ class Preprocessor {
                 try {
                     const { RobustJsonParser } = await import('@/core/utils/JsonParser');
                     const parsed = RobustJsonParser.parse(recallDecisionRaw);
-                    if (parsed?.recalls && Array.isArray(parsed.recalls)) {
-                        agenticRecalls = parsed.recalls;
+                    if (parsed && Object.prototype.hasOwnProperty.call(parsed, 'lookup')) {
+                        throw new Error('补查请求不是最终召回决策');
+                    }
+                    if (Array.isArray(parsed?.recalls) && parsed.recalls.every((recall: any) =>
+                        recall && typeof recall.id === 'string' && recall.id.trim()
+                        && typeof recall.score === 'number' && Number.isFinite(recall.score)
+                        && recall.score >= 0 && recall.score <= 1
+                        && (recall.reason === undefined || typeof recall.reason === 'string')
+                    )) {
+                        agenticRecalls = parsed.recalls.map((recall: any) => ({ ...recall, reason: recall.reason || '' }));
                         Logger.info(LogModule.PREPROCESS, 'Agentic RAG 召回决策已解析', {
                             count: agenticRecalls!.length,
                         });
@@ -151,6 +171,9 @@ class Preprocessor {
                 }
             }
 
+            // 纯召回决策不是要追加到用户消息中的正文；混合模板的 output 保持兼容。
+            const hasRecallOutput = Boolean(recallDecisionRaw) || /<recall_decision\b/i.test(rawOutput);
+            const output = hasRecallOutput && !context.extractedTags?.output ? null : context.output;
             const processingTime = Date.now() - startTime;
             Logger.success(LogModule.PREPROCESS, '预处理完成', {
                 outputLength: output?.length || 0,

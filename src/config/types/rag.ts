@@ -136,6 +136,26 @@ export interface RecallConfig {
         entities: number;
     };
 
+    /** 一层关系联想；旧配置缺省时使用内置限额。 */
+    relationRecall?: {
+        enabled?: boolean;
+        perEntityLimit?: number;
+        totalLimit?: number;
+    };
+    /** 最终召回预算，与候选 TopK 独立；0 数量/Token 预算表示不限制。 */
+    selection?: {
+        eventLimit?: number;
+        entityLimit?: number;
+        maxTokens?: number;
+        minScore?: number;
+    };
+    /** 重排仅作辅助修正，范围 0–0.3，缺省 0.15。 */
+    rerankWeight?: number;
+    /** 按实际消息维护剧情时间、场景和事项状态，不增加独立模型调用。 */
+    storyContext?: { enabled?: boolean; maxItems?: number };
+    /** Agentic 目录预算；full 保持旧的完整目录行为，adaptive 支持一次显式补查。 */
+    agenticIndex?: { mode?: 'adaptive' | 'full'; maxRecords?: number; maxTokens?: number; allowLookup?: boolean };
+
     /** Embedding 详细配置 */
     embedding?: {
         topK: number;

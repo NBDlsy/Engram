@@ -91,6 +91,24 @@ describe('HistoryTask Integration Tests', () => {
     });
 
     describe('execute', () => {
+        it('单楼层范围也执行摘要与实体提取', async () => {
+            const task = new HistoryTask(1, 1, ['summary', 'entity']);
+            const tasks = await task.estimate();
+            expect(tasks).toHaveLength(2);
+            for await (const _ of task.execute(tasks, () => false, () => {})) {}
+            expect(mocks.mockSummarizer.triggerSummary).toHaveBeenCalledWith(true, [1, 1]);
+            expect(mocks.mockEntityBuilder.extractByRange).toHaveBeenCalledWith([1, 1], true);
+        });
+        it('范围末尾不足一个分片时，最后一楼不会遗漏', async () => {
+            const summary = new HistoryTask(1, 21, ['summary']);
+            const summaryTasks = await summary.estimate(); expect(summaryTasks[0].progress.total).toBe(2);
+            for await (const _ of summary.execute(summaryTasks, () => false, () => {})) {}
+            expect(mocks.mockSummarizer.triggerSummary).toHaveBeenLastCalledWith(true, [21, 21]);
+            const entity = new HistoryTask(1, 101, ['entity']);
+            const entityTasks = await entity.estimate(); expect(entityTasks[0].progress.total).toBe(3);
+            for await (const _ of entity.execute(entityTasks, () => false, () => {})) {}
+            expect(mocks.mockEntityBuilder.extractByRange).toHaveBeenLastCalledWith([101, 101], true);
+        });
         it('should call services with correct parameters during execution', async () => {
             const task = new HistoryTask(1, 5, ['summary', 'entity']);
             const subTasks = await task.estimate();

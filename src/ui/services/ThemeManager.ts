@@ -2,6 +2,7 @@ import { SettingsManager } from '@/config/settings';
 import { Logger } from '@/core/logger';
 import type { ThemeName} from '../styles/themes';
 import { themes } from '../styles/themes';
+import manifest from '../../../manifest.json';
 
 /**
  * ThemeManager - 全局主题管理器
@@ -63,19 +64,24 @@ export class ThemeManager {
     }
 
     /**
-     * 注入样式表 (dist/style.css)
+     * 在宿主未加载样式时，补充当前版本的样式表。
      */
     private static injectStyles() {
+        // 开发模式的 CSS 由 Vite 接管。
+        if (process.env.NODE_ENV === 'development') {return;}
         const cssId = 'engram-styles';
         if (document.querySelector(`#${cssId}`)) {return;}
+        const scriptUrl = import.meta.url;
+        const styleFile = manifest.css.split('/').at(-1)!;
+        const styleUrl = new URL(styleFile, scriptUrl).href;
+        if (Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).some(link => link.href === styleUrl)) {return;}
 
         const link = document.createElement('link');
         link.id = cssId;
         link.rel = 'stylesheet';
         link.type = 'text/css';
-        // 注意：这里假设 dist/style.css 路径是相对于 index.html 的
-        // 添加时间戳防止缓存
-        link.href = `scripts/extensions/Engram_project/dist/style.css?v=${Date.now()}`;
+        // 相对实际加载的脚本定位，支持用户自行重命名扩展目录。
+        link.href = styleUrl;
         document.head.append(link);
     }
 

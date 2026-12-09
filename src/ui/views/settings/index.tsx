@@ -32,7 +32,7 @@ export const Settings: React.FC = () => {
                 onChange={(id: string) => setActiveTab(id as SettingsTabType)}
             />
 
-            <div className="flex-1 overflow-y-auto custom-scrollbar p-6">
+            <div className={`min-w-0 flex-1 overflow-y-auto custom-scrollbar ${activeTab === 'data' ? 'p-3 sm:p-6' : 'p-6'}`}>
                 {activeTab === 'appearance' && <AppearanceTab />}
                 {activeTab === 'features' && <FeaturesTab />}
                 {activeTab === 'data' && <DataTab />}

@@ -6,7 +6,10 @@ import { tryGetDbForChat } from '@/data/db';
 import { getCurrentChatId } from '@/integrations/tavern';
 import { type RecallCandidate, brainRecallCache } from '@/modules/rag/retrieval/BrainRecallCache';
 import type { ScoredEvent } from '@/modules/rag/retrieval/HybridScorer';
+import type { KeywordEntityCandidate } from '@/modules/rag/retrieval/EntityRelations';
+import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
 import type { JobContext } from '../../core/JobContext';
+import { WorkflowEngine } from '../../core/WorkflowEngine';
 import type { IStep } from '../../core/Step';
 
 export class BrainRecallStep implements IStep {
@@ -17,7 +20,7 @@ export class BrainRecallStep implements IStep {
         const candidates: ScoredEvent[] = context.data.candidates || [];
         const config: RecallConfig = context.data.recallConfig || SettingsManager.get('apiSettings')?.recallConfig || DEFAULT_RECALL_CONFIG;
         const brainConfig: BrainRecallConfig = config.brainRecall || DEFAULT_BRAIN_RECALL_CONFIG;
-        const keywordEntityIds: { id: string, score: number }[] = context.data.keywordEntityIds || [];
+        const keywordEntityIds: KeywordEntityCandidate[] = context.data.keywordEntityIds || [];
 
         // V1.4.1 Fix: 即使没有事件候选，只要有实体召回，也必须继续
         if (candidates.length === 0 && keywordEntityIds.length === 0) {
@@ -27,10 +30,11 @@ export class BrainRecallStep implements IStep {
 
         const chatId = getCurrentChatId();
         const db = tryGetDbForChat(chatId || '');
-        const allEntities = await (db?.entities.toArray() || []);
+        const allEntities = db ? (await recallCorpusCache.read(db)).corpus.entities : [];
+        WorkflowEngine.assertActive(context);
         const entityMap = new Map(allEntities.map(e => [e.id, e]));
 
-        if (brainConfig.enabled) {
+        if (brainConfig.enabled && !context.input?.isManualTest) {
             brainRecallCache.setConfig(brainConfig);
             brainRecallCache.nextRound();
 
@@ -41,10 +45,10 @@ export class BrainRecallStep implements IStep {
                     const entity = entityMap.get(ke.id)!;
                     return {
                         category: 'entity',
-                        embeddingScore: 1.0,
+                        embeddingScore: ke.score,
                         id: entity.id,
                         label: entity.name,
-                        rerankScore: 1.0,
+                        rerankScore: ke.score,
                     };
                 });
 
@@ -52,12 +56,12 @@ export class BrainRecallStep implements IStep {
             const mappedCandidates: RecallCandidate[] = candidates.map(c => {
                 let {rerankScore} = c;
                 if (rerankScore === undefined && config.useRerank) {
-                    const baseScore = typeof c.embeddingScore === 'number' ? c.embeddingScore : 0;
+                    const baseScore = Math.max(c.embeddingScore || 0, c.keywordScore || 0);
                     rerankScore = Math.min(0.8, baseScore);
                 }
 
                 return {
-                    embeddingScore: c.embeddingScore || 0,
+                    embeddingScore: Math.max(c.embeddingScore || 0, c.keywordScore || 0),
                     embeddingVector: c.node?.embedding,
                     id: c.id,
                     label: c.node?.structured_kv?.event || (c.summary ? c.summary.slice(0, 10) : 'event'),
@@ -69,6 +73,10 @@ export class BrainRecallStep implements IStep {
             Logger.debug(LogModule.RAG_INJECT, `类脑引擎输入: 事件=${mappedCandidates.length}, 实体=${entityCandidates.length}`);
 
             const brainResults = brainRecallCache.process(allMappedCandidates);
+            context.data.brainStats = {
+                round: brainRecallCache.getCurrentRound(),
+                snapshot: brainRecallCache.getShortTermSnapshot()
+            };
 
             // 3. 更新事件候选分数 (V1.4.5: 改为增量加成模式，不再直接覆盖)
             const candidateMap = new Map(candidates.map(c => [c.id, c]));
@@ -107,6 +115,9 @@ export class BrainRecallStep implements IStep {
 
                     return {
                         ...entity,
+                        _recallSource: ke.source,
+                        _recallReason: ke.reason,
+                        _keywordScore: ke.score,
                         _recallWeight: brainSlot ? brainSlot.finalScore : clamped,
                     };
                 });
@@ -124,6 +135,9 @@ export class BrainRecallStep implements IStep {
                 .filter(ke => entityMap.has(ke.id))
                 .map(ke => ({
                     ...entityMap.get(ke.id)!,
+                    _recallSource: ke.source,
+                    _recallReason: ke.reason,
+                    _keywordScore: ke.score,
                     _recallWeight: ke.score || 1
                 }));
 

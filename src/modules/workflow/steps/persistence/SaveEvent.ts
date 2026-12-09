@@ -1,9 +1,11 @@
 import { Logger } from '@/core/logger';
 import type { EventNode } from '@/data/types/graph';
-import { MacroService, hideMessageRange } from '@/integrations/tavern';
+import { getEventSource } from '@/data/EventIdentity';
+import { MacroService, getCurrentChatId, hideMessageRange } from '@/integrations/tavern';
 import { useMemoryStore } from '@/state/memoryStore';
 import { notificationService } from '@/ui/services/NotificationService';
 import type { JobContext } from '../../core/JobContext';
+import { WorkflowEngine } from '../../core/WorkflowEngine';
 import type { IStep } from '../../core/Step';
 
 // Replaces Pipeline.ts logic
@@ -11,15 +13,16 @@ export class SaveEvent implements IStep {
     name = 'SaveEvent';
 
     async execute(context: JobContext): Promise<void> {
-
-
+        context.chatId ??= getCurrentChatId();
+        WorkflowEngine.assertActive(context);
         const content = context.output || context.cleanedContent;
-        if (!content) {
+        if (!content && !Array.isArray(context.parsedData?.events)) {
             throw new Error('SaveEvent: 无内容可保存');
         }
 
         const store = useMemoryStore.getState();
         const db = await store.initChat();
+        WorkflowEngine.assertActive(context);
         if (!db) {throw new Error('No chat context');}
 
 
@@ -35,7 +38,7 @@ export class SaveEvent implements IStep {
                 if (parsed && parsed.events) {
                     eventsToSave = parsed.events;
                 }
-            } catch {
+            } catch (e) {
                 throw new Error('SaveEvent: 无法解析 JSON 事件数据', { cause: e });
             }
         }
@@ -44,7 +47,7 @@ export class SaveEvent implements IStep {
             throw new Error('SaveEvent: 无有效事件');
         }
 
-        const savedEvents: EventNode[] = [];
+        const preparedEvents: Omit<EventNode, 'id' | 'timestamp'>[] = [];
         const range = context.input.range || [0, 0];
 
         // 3. 保存逻辑 (Burn & Save)
@@ -84,7 +87,7 @@ export class SaveEvent implements IStep {
             const rawSummary = evt.summary || `[Summary Missing] ${kv.event || '无摘要'}`;
             const burnedSummary = `${titleLine}${metaLine}${rawSummary}`;
 
-            const saved = await store.saveEvent({
+            preparedEvents.push({
                 is_archived: false,
                 is_embedded: false,
                 level: 0,
@@ -103,22 +106,25 @@ export class SaveEvent implements IStep {
                 },
                 summary: burnedSummary
             });
-            savedEvents.push(saved);
         }
-
-        context.output = savedEvents;
-
-        // 4. 后置操作
-        // 如果是外部导入，则不影响主线聊天记录的游标更新
         const isImport = context.input?.isImport === true;
-
-        // Update last summarized floor (State)
-        if (range[1] > 0 && !isImport) {
-            await store.setLastSummarizedFloor(range[1]);
-        }
+        const sourceText = isImport ? context.input.text || context.input.chatHistory : context.input.chatHistory;
+        const source = typeof sourceText === 'string' && sourceText.trim()
+            ? getEventSource(isImport ? 'import' : 'chat', range, sourceText)
+            : undefined;
+        const savedEvents = await store.saveEvents(preparedEvents, {
+            chatId: context.chatId ?? undefined,
+            lastSummarizedFloor: range[1] > 0 && !isImport ? range[1] : undefined,
+            assertActive: () => WorkflowEngine.assertActive(context),
+            source,
+            onCommitted: count => { context.metadata.insertedEventCount = count; },
+        });
+        context.output = savedEvents;
+        WorkflowEngine.assertActive(context);
 
         // Refresh Macro Cache
         await MacroService.refreshEngramCache();
+        WorkflowEngine.assertActive(context);
 
         // 5. Auto Hide (Optional) - Should this be a separate step?
         // 放在这里方便，或者放在 Workflow 的最后
@@ -133,12 +139,17 @@ export class SaveEvent implements IStep {
                 savedEventCount: savedEvents.length,
                 workflowRange: range,
             });
-            hideMessageRange(startIndex, endIndex).catch(error => {
+            hideMessageRange(startIndex, endIndex, context.chatId ?? undefined).catch(error => {
                 Logger.error('SaveEvent', '自动隐藏失败', error);
             });
         }
 
-        Logger.success('SaveEvent', `已保存 ${savedEvents.length} 个事件`);
-        notificationService.success(`已保存 ${savedEvents.length} 个事件`, 'Engram');
+        const insertedCount = context.metadata.insertedEventCount ?? savedEvents.length;
+        Logger.success('SaveEvent', `新增 ${insertedCount} 个事件，复用 ${savedEvents.length - insertedCount} 个已有事件`);
+        if (insertedCount > 0) {
+            notificationService.success(`已保存 ${insertedCount} 个事件`, 'Engram');
+        } else {
+            notificationService.info('已跳过重复摘要，保留已有记忆', 'Engram');
+        }
     }
 }

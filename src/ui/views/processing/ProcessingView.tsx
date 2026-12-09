@@ -56,8 +56,8 @@ const TAB_INFO: Record<ProcessingTab, TabInfo> = {
     vectorization: { subtitle: '管理记忆事件的向量嵌入状态', title: '向量化' },
 };
 
-export const ProcessingView: React.FC<ProcessingViewProps> = ({ onNavigate }) => {
-    const [activeTab, setActiveTab] = useState<ProcessingTab>('summary');
+export const ProcessingView: React.FC<ProcessingViewProps> = ({ onNavigate, initialTab }) => {
+    const [activeTab, setActiveTab] = useState<ProcessingTab>(initialTab && MAIN_TABS.some(tab => tab.id === initialTab) ? initialTab : 'summary');
     const currentInfo = TAB_INFO[activeTab];
 
     // Unified State Management

@@ -4,6 +4,8 @@ import type { RecallConfig } from '@/config/types/rag';
 import { LogModule, Logger } from '@/core/logger';
 import { type ScoredEvent, mergeResults, scoreAndSort } from '@/modules/rag/retrieval/HybridScorer';
 import { rerankService } from '@/modules/rag/retrieval/Reranker';
+import { buildRecallQuery } from '@/modules/rag/retrieval/QueryBuilder';
+import { relevantObligations, type StoryState } from '@/modules/memory/StoryContext';
 import type { JobContext } from '../../core/JobContext';
 import type { IStep, RetryConfig } from '../../core/Step';
 
@@ -57,6 +59,18 @@ export class RerankMergeStep implements IStep {
         }
 
         const candidates = [...candidateMap.values()];
+        const story = context.data.storyState as StoryState | undefined;
+        const query = context.input?.query || '';
+        if (story && /待办|未完成|还要|还需要|接下来/.test(query) && !/是否|有没有|完成了吗|兑现了吗/.test(query)) {
+            const items = relevantObligations(story, query);
+            for (const candidate of candidates) {
+                const linked = items.filter(item => item.eventIds.includes(candidate.id));
+                if (linked.some(item => item.status === 'pending')) {candidate.contextAdjustment = 0.06;}
+                else if (linked.length && linked.every(item => item.status === 'fulfilled' || item.status === 'cancelled')) {candidate.contextAdjustment = -0.06;}
+                if (candidate.contextAdjustment) {candidate.reason = [candidate.reason, candidate.contextAdjustment > 0
+                    ? '本轮需要处理待完成事项' : '相关事项已有完成或取消依据'].filter(Boolean).join('；');}
+            }
+        }
         const activeConfig = config || SettingsManager.get('apiSettings')?.recallConfig || DEFAULT_RECALL_CONFIG;
 
         if (candidates.length === 0) {
@@ -67,39 +81,53 @@ export class RerankMergeStep implements IStep {
 
         // P1 Fix: 二次 hard-limit，避免 KeywordRetrieveStep 的候选爆炸穿透到后续
         // - 若配置存在 keywordTopK/events，则以其为上限，否则回退 embedding.topK
-        const hardLimit = activeConfig.keywordTopK?.events ?? activeConfig.embedding?.topK ?? 50;
-        const limitedCandidates = candidates.slice(0, Math.max(1, hardLimit));
+        const keywordLimit = activeConfig.keywordTopK?.events ?? activeConfig.embedding?.topK ?? 50;
+        const keywordEventsEnabled = activeConfig.useKeywordRecall !== false && activeConfig.enableEventKeyword !== false;
+        const hardLimit = keywordEventsEnabled && keywordLimit > 0 ? keywordLimit
+            : activeConfig.useEmbedding ? activeConfig.embedding?.topK ?? 50 : 0;
+        const rankedCandidates = scoreAndSort(candidates, 0);
+        const limit = Number.isFinite(hardLimit) ? Math.max(0, Math.floor(hardLimit)) : 50;
+        const limitedCandidates = rankedCandidates.slice(0, limit);
+        context.data.filteredRecalls = rankedCandidates.slice(limit, limit + 30).map(candidate => ({
+            category: 'event', id: candidate.id, label: candidate.node?.structured_kv?.event || candidate.id,
+            score: candidate.hybridScore, reason: '超过合并候选上限'
+        }));
 
         context.data.originalCandidateCount = candidates.length;
         context.data.keywordHardLimit = hardLimit;
 
         // 在重试机制介入前，预先设置好降级候选列表，以防多次尝试彻底失败后 WorkflowEngine 根据 ignoreFailure 继续执行时空结果
-        context.data.candidates = scoreAndSort(limitedCandidates, 0);
+        context.data.candidates = limitedCandidates;
 
         // 2. Rerank 重排序 (如果启用且服务可用)
         let finalCandidates = limitedCandidates;
         let rerankTime = 0;
 
-        if (activeConfig.useRerank && rerankService.isEnabled()) {
+        if (limitedCandidates.length && activeConfig.useRerank && activeConfig.rerankWeight !== 0 && rerankService.isEnabled()) {
             context.data.rerankStartTime = Date.now();
             const query = context.input?.query as string;
             const unifiedQueries = context.input?.unifiedQueries as string[] | undefined;
-            const rerankQuery = unifiedQueries?.[0] || query;
+            const rerankQuery = buildRecallQuery(query, unifiedQueries, context.input?.intentContext);
             const documents = limitedCandidates.map(c => c.summary);
 
             try {
                 const rerankResults = await rerankService.rerank(rerankQuery, documents);
+                context.data.rerankCount = rerankResults.length;
                 rerankTime = Date.now() - context.data.rerankStartTime;
 
                 const embeddingMap = new Map(limitedCandidates.map(c => [c.id, c]));
                 const alpha = rerankService.getHybridAlpha();
 
-                finalCandidates = mergeResults(
+                // 服务不可用时可能返回全 0 占位，保留已完成的本地排序。
+                const validResults = rerankResults.filter(result => Number.isFinite(result.relevance_score)
+                    && result.relevance_score >= 0 && result.relevance_score <= 1);
+                finalCandidates = validResults.some(result => result.relevance_score > 0) ? mergeResults(
                     embeddingMap,
-                    rerankResults,
+                    validResults,
                     limitedCandidates,
-                    alpha
-                );
+                    alpha,
+                    activeConfig.rerankWeight ?? 0.15
+                ) : limitedCandidates;
                 
                 context.data.candidates = finalCandidates;
             } catch (error: any) {

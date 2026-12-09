@@ -16,6 +16,8 @@ vi.mock('@/core/logger', () => ({
 
 vi.mock('@/config/settings', () => ({
     SettingsManager: {
+        subscribe: vi.fn(() => () => {}),
+        getSettings: vi.fn(() => ({ syncConfig: { enabled: false, autoSync: false } })),
         get: vi.fn((key) => {
             if (key === 'summarizerConfig') return { floorInterval: 2 };
             return {};

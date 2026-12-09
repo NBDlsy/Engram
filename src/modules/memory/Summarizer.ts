@@ -4,6 +4,9 @@
 
 import { SettingsManager } from "@/config/settings";
 import { eventWatcher } from '@/core/events/EventWatcher';
+import { getDbForChat } from '@/data/db';
+import { getEventSource } from '@/data/EventIdentity';
+import { ChatHistoryHelper } from '@/integrations/tavern/chat/chatHistory';
 import { useMemoryStore } from '@/state/memoryStore'; // Used for setLastSummarizedFloor
 import { notificationService } from '@/ui/services/NotificationService';
 import type {
@@ -117,13 +120,12 @@ class SummarizerService {
      * V0.8: 修复时序问题，直接从 chatManager.getState() 读取确保获取最新值
      */
     private async getLastSummarizedFloor(): Promise<number> {
-        // 如果缓存有值且不是刚被清零，直接返回
-        if (this._lastSummarizedFloor > 0) {return this._lastSummarizedFloor;}
-
-        // 直接从 IndexedDB 读取，避免 memoryStore 缓存未初始化的问题
+        // 同步恢复、提交后取消都可能改变 DB 游标，异步读取始终以持久化状态为准。
+        const chatId = this.getCurrentChatId();
         try {
             const { chatManager } = await import('@/data/ChatManager');
-            const state = await chatManager.getState();
+            const state = await chatManager.getState(chatId ?? undefined);
+            if (this.getCurrentChatId() !== chatId) {return 0;}
             this._lastSummarizedFloor = state.last_summarized_floor;
             this.log('debug', '从 DB 读取 lastSummarizedFloor', { value: this._lastSummarizedFloor });
             return this._lastSummarizedFloor;
@@ -152,7 +154,6 @@ class SummarizerService {
      * 获取当前真实楼层数
      */
     private getCurrentFloor(): number {
-        // @ts-expect-error
         const context = window.SillyTavern?.getContext?.();
         if (!context?.chat) {
             return 0;
@@ -165,7 +166,6 @@ class SummarizerService {
      * 获取当前聊天 ID
      */
     private getCurrentChatId(): string | null {
-        // @ts-expect-error
         const context = window.SillyTavern?.getContext?.();
         return context?.chatId || null;
     }
@@ -354,6 +354,7 @@ class SummarizerService {
         }
 
         const currentFloor = this.getCurrentFloor();
+        const chatId = this.getCurrentChatId();
 
         this.isSummarizing = true;
         this.cancelRequested = false; // 重置取消标志
@@ -370,6 +371,11 @@ class SummarizerService {
         });
 
         try {
+            const { WorkflowEngine } = await import('@/modules/workflow/core/WorkflowEngine');
+            WorkflowEngine.assertActive({ chatId, signal: cancelSignal });
+            await this.getLastSummarizedFloor();
+            WorkflowEngine.assertActive({ chatId, signal: cancelSignal });
+
             // 1. Calculate Range
             let startFloor: number;
             let endFloor: number;
@@ -409,6 +415,25 @@ class SummarizerService {
             if (startFloor > endFloor) {return null;}
 
             const range: [number, number] = [startFloor, endFloor];
+            if (!chatId) {return null;}
+            const sourceText = ChatHistoryHelper.getChatHistory(range);
+            const source = getEventSource('chat', range, sourceText);
+            const existing = await getDbForChat(chatId).events.filter(event =>
+                event.level === 0 && event.source?.kind === source.kind &&
+                event.source?.fingerprint === source.fingerprint &&
+                event.source_range?.start_index === startFloor && event.source_range?.end_index === endFloor,
+            ).toArray();
+            WorkflowEngine.assertActive({ chatId, signal: cancelSignal });
+            if (sourceText.trim() && existing.length > 0) {
+                // 重置进度后再次扫描也只复用已有结果，仍需推进进度以继续处理后续楼层。
+                await useMemoryStore.getState().saveEvents(existing, {
+                    chatId, source, lastSummarizedFloor: endFloor,
+                    assertActive: () => WorkflowEngine.assertActive({ chatId, signal: cancelSignal }),
+                });
+                await this.getLastSummarizedFloor();
+                if (manual) {notificationService.info('这段对话已总结，已保留原有记忆', 'Engram');}
+                return null;
+            }
             this.log('info', '准备总结', {
                 autoHide: this.config.autoHide,
                 bufferSize: this.config.bufferSize,
@@ -422,7 +447,6 @@ class SummarizerService {
             });
 
             // 2. Run Workflow
-            const { WorkflowEngine } = await import('@/modules/workflow/core/WorkflowEngine');
             const { createSummaryWorkflow } = await import('@/modules/workflow/definitions/SummaryWorkflow');
             const { WorldBookSlotService } = await import('@/integrations/tavern/worldbook');
             await WorldBookSlotService.init();
@@ -431,6 +455,7 @@ class SummarizerService {
             const previewEnabled = globalPreviewEnabled && (this.config.previewEnabled ?? true);
 
             const context = await WorkflowEngine.run(createSummaryWorkflow(), {
+                chatId,
                 config: {
                     autoHide: this.config.autoHide,
                     logType: 'summarize',
@@ -446,6 +471,12 @@ class SummarizerService {
 
             // 3. Construct Result (Backward Compatibility)
             const savedEvents = context.output; // From SaveEvent (Array of EventNodes)
+            WorkflowEngine.assertActive(context);
+            // 提前结束或未执行持久化的工作流不能推进总结进度。
+            if (!Array.isArray(savedEvents) || savedEvents.length === 0 ||
+                !context.metadata.stepsExecuted.includes('SaveEvent')) {
+                return null;
+            }
 
             // If SaveEvent returns array of events, we construct a SummaryResult-like object
             // Or just return the list. Original method returned SummaryResult (single object).
@@ -464,11 +495,11 @@ class SummarizerService {
             };
 
             if (Array.isArray(savedEvents) && savedEvents.length > 0) {
-                SettingsManager.incrementStatistic('totalEvents', savedEvents.length);
+                SettingsManager.incrementStatistic('totalEvents', context.metadata.insertedEventCount ?? savedEvents.length);
             }
 
             // Update local state (redundant if SaveEvent updated store, but safe)
-            this._lastSummarizedFloor = endFloor;
+            await this.getLastSummarizedFloor();
             this.summaryHistory.push(result);
 
             // V1.0.5: 联动触发精简 - 总结完成后检查是否需要精简
@@ -477,6 +508,7 @@ class SummarizerService {
                 const trimStatus = await eventTrimmer.getStatus();
                 const trimConfig = eventTrimmer.getConfig();
                 const trimAvailability = await eventTrimmer.canTrim();
+                WorkflowEngine.assertActive(context);
 
                 this.log('debug', '自动精简触发检查', {
                     canTrim: trimAvailability.canTrim,

@@ -132,7 +132,7 @@ export const VectorizationPanel: React.FC<VectorizationPanelProps> = ({
             return;
         }
 
-        if (!confirm('确定要重新嵌入所有事件吗？这将清除现有嵌入并重新生成。')) {
+        if (!confirm('确定要重新嵌入所有事件吗？成功后替换原向量，失败时保留已有向量。')) {
             return;
         }
 

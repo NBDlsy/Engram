@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { retriever } from '@/modules/rag/retrieval/Retriever';
+vi.mock('@/modules/memory/StoryContextService', () => ({
+    storyContextService: { refresh: vi.fn(async () => ({ state: { scene: { actors: [], references: {} }, obligations: [] }, text: '' })) }
+}));
 
 const mockDb = {
     events: {

@@ -130,7 +130,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
 
     summarizerConfig: globalSettings.summarizerConfig || {},
 
-    syncConfig: globalSettings.syncConfig || { enabled: false, autoSync: true },
+    syncConfig: globalSettings.syncConfig || { enabled: false, autoSync: true, uploadInterval: 60 },
     toggleCustomMacro: (id) => set((state) => ({
         customMacros: state.customMacros.map(m => m.id === id ? { ...m, enabled: !m.enabled } : m),
         hasChanges: true

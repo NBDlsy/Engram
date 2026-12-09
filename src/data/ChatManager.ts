@@ -7,7 +7,7 @@
 
 import { Logger } from '@/core/logger';
 import { type ChatDatabase, type ChatMeta, getDbForChat } from './db';
-import { getCurrentCharacter, getCurrentChatId } from '@/integrations/tavern';
+import { getCurrentCharacter, getCurrentChatId, getSTContext } from '@/integrations/tavern';
 import { DEFAULT_SCOPE_STATE, type ScopeState } from './types/graph';
 
 /** Meta 表中的状态 key */
@@ -57,8 +57,8 @@ class ChatManager {
     /**
      * 获取当前聊天的状态
      */
-    async getState(): Promise<ScopeState> {
-        const db = this.getCurrentDb();
+    async getState(chatId?: string): Promise<ScopeState> {
+        const db = chatId ? getDbForChat(chatId) : this.getCurrentDb();
         if (!db) {return DEFAULT_SCOPE_STATE;}
 
         try {
@@ -76,28 +76,47 @@ class ChatManager {
     /**
      * 更新当前聊天的状态
      */
-    async updateState(partialState: Partial<ScopeState>): Promise<void> {
-        const db = this.getCurrentDb();
+    async updateState(partialState: Partial<ScopeState>, chatId?: string): Promise<void> {
+        const db = chatId ? getDbForChat(chatId) : this.getCurrentDb();
         if (!db) {return;}
 
         try {
-            const currentState = await this.getState();
-            const newState = { ...currentState, ...partialState };
-            await db.meta.put({ key: STATE_KEY, value: newState });
+            // 读改写必须串行提交，否则实体进度更新会覆盖刚写入的总结进度。
+            // 嵌套调用会复用 saveEvents 的事务，仍支持整个批次回滚。
+            await db.transaction('rw', db.meta, async () => {
+                const meta = await db.meta.get(STATE_KEY);
+                const newState = {
+                    ...DEFAULT_SCOPE_STATE,
+                    ...(meta?.value as Partial<ScopeState> | undefined),
+                    ...partialState,
+                    chatId: db.name.slice('Engram_'.length),
+                };
+                await db.meta.put({ key: STATE_KEY, value: newState });
+            });
         } catch (error) {
             Logger.error(MODULE, '更新状态失败:', error);
+            throw error;
         }
     }
 
     /**
      * 保存角色名到当前数据库（用于 UI 显示）
      */
-    async saveCharacterName(): Promise<void> {
-        const db = this.getCurrentDb();
-        if (!db) {return;}
-
-        const name = this.getCharacterName();
-        await db.meta.put({ key: CHARACTER_KEY, value: name });
+    async saveCharacterName(chatId = getCurrentChatId()): Promise<void> {
+        const context = getSTContext();
+        if (!chatId || context?.chatId !== chatId || context.groupId != null) {return;}
+        const character = context.characters?.[context.characterId];
+        if (!character?.avatar) {return;}
+        const db = getDbForChat(chatId);
+        await db.transaction('rw', db.meta, async () => {
+            const owner = await db.meta.get('character_avatar');
+            // 角色索引会变化，avatar 文件标识更稳定；不重绑已经属于其他角色的库。
+            if (owner?.value && owner.value !== character.avatar) {return;}
+            await db.meta.bulkPut([
+                { key: CHARACTER_KEY, value: character.name },
+                { key: 'character_avatar', value: character.avatar },
+            ]);
+        });
     }
 
     /**

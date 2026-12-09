@@ -5,12 +5,20 @@
 /**
  * 单条召回结果
  */
+import type { KeywordEvidence } from '@/modules/rag/retrieval/KeywordScorer';
+import type { RelationTrace } from '@/modules/rag/retrieval/EntityRelations';
+import type { FilteredRecallItem, RecallSelectionStats } from '@/modules/workflow/steps/rag/SelectRecallStep';
+import type { StoryState } from '@/modules/memory/StoryContext';
+import type { KeywordIndexStats } from '@/modules/rag/retrieval/RecallCorpusCache';
+import type { StoryReplayStats } from '@/modules/memory/StoryContextService';
+
 export interface RecallResultItem {
     eventId: string;
     summary: string;
     category: string;
     embeddingScore: number;       // 向量相似度 [0-1]
-    keywordScore?: number;        // 关键词匹配分数 [0.8 / 0.9]
+    keywordScore?: number;        // 分层关键词匹配分数 [0-1]
+    keywordEvidence?: KeywordEvidence;
     rerankScore?: number;         // Rerank 分数 [0-1]
     hybridScore?: number;         // 混合分数
     isTopK: boolean;              // 是否进入 TopK
@@ -27,6 +35,7 @@ export interface RecallStats {
     topKCount: number;            // TopK 数量
     rerankCount: number;          // Rerank 后数量
     latencyMs: number;            // 耗时 (ms)
+    keywordMatchedEvents?: number;
 }
 
 /**
@@ -50,11 +59,18 @@ export interface RecallLogEntry {
     timestamp: number;
     query: string;                        // 检索查询
     preprocessedQuery?: string;           // 预处理后的查询
-    mode: 'embedding' | 'hybrid' | 'agentic';         // (Disabled in V0.8.5)
+    mode: 'embedding' | 'hybrid' | 'agentic' | 'keyword';
     results: RecallResultItem[];          // 召回结果
     recalledEntities?: any[];             // V1.4: 被激活的实体列表
     stats: RecallStats;                   // 统计信息
     brainStats?: BrainRecallStats;        // 类脑召回详情
+    selectionStats?: RecallSelectionStats;
+    filteredRecalls?: FilteredRecallItem[];
+    relationTraces?: RelationTrace[];
+    storyState?: StoryState;
+    corpusCacheHit?: boolean;
+    keywordIndexStats?: KeywordIndexStats;
+    storyReplay?: StoryReplayStats;
 }
 
 /**

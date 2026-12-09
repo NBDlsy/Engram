@@ -4,6 +4,14 @@ import { getBuiltInTemplateById } from '@/config/types/defaults';
 import type { PromptCategory, PromptTemplate } from '@/config/types/prompt';
 import { Logger } from '@/core/logger';
 
+const DEFAULT_SYNC_WARNING_THRESHOLD_MB = 15;
+
+/** 旧配置或无效值沿用原有的 15 MB 提醒阈值。 */
+export function getSyncWarningThresholdMB(value: unknown): number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+        ? value : DEFAULT_SYNC_WARNING_THRESHOLD_MB;
+}
+
 export interface EngramSettings {
     theme: string;
     presets: Record<string, any>; // 待扩展的预设类型，暂时使用 Record
@@ -33,6 +41,8 @@ export interface EngramSettings {
     syncConfig: {
         enabled: boolean;  // 总开关：是否启用同步功能
         autoSync: boolean; // 是否在数据变动时自动上传
+        uploadInterval?: number; // 自动上传间隔（秒）；旧配置默认 60 秒
+        warningThresholdMB?: number; // 同步数据大小提醒阈值（MB）；旧配置默认 15 MB
     };
     statistics: {
         firstUseAt: number | null; // 首次使用时间戳
@@ -75,6 +85,8 @@ const defaultSettings: EngramSettings = Object.freeze({
     syncConfig: {
         enabled: false, // 默认关闭（Beta功能）
         autoSync: true, // 启用后默认开启自动同步
+        uploadInterval: 60,
+        warningThresholdMB: DEFAULT_SYNC_WARNING_THRESHOLD_MB,
     },
     statistics: {
         activeDays: [],
@@ -123,7 +135,6 @@ export class SettingsManager {
      * 获取 SillyTavern context
      */
     private static getContext(): any {
-        // @ts-expect-error
         return window.SillyTavern?.getContext?.();
     }
 

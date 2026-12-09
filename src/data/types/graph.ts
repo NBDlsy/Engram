@@ -76,6 +76,12 @@ export interface EventNode {
         end_index: number;
     };
 
+    /** 可选提取来源，旧记录无需迁移。相同输入的重试复用已有事件。 */
+    source?: {
+        kind: 'chat' | 'import';
+        fingerprint: string;
+    };
+
 
     /**
      * 是否锁定 (阻止自动归档/精简)
@@ -143,7 +149,7 @@ export interface EntityNode {
      * [For Machine] Open KV Container
      * 完全开放的 JSON 对象。AI 可自由写入。
      * 约定字段:
-     * - relations: EntityRelation[] (用于多跳检索)
+     * - relations: Record<目标名, RelationInfo>；兼容 EntityRelation[] (用于一层关系检索)
      * - identity: string (核心身份)
      * - description: string (在剧情中的简短定位)
      * - tags: string[] (特征标签)

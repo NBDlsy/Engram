@@ -1,0 +1,796 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    DEFAULT_BRAIN_RECALL_CONFIG,
+    DEFAULT_RECALL_CONFIG
+} from '@/config/types/defaults';
+import type { RecallConfig } from '@/config/types/rag';
+import { RecallLogService } from '@/core/logger/RecallLogger';
+import { getDbForChat } from '@/data/db';
+import type { EntityNode, EventNode } from '@/data/types/graph';
+import { MacroService, WorldInfoService } from '@/integrations/tavern';
+import { EjsProcessor } from '@/integrations/tavern/prompt/ejsProcessor';
+import { WorldbookScannerService } from '@/integrations/tavern/worldbook/scanner';
+import { embeddingService } from '@/modules/rag/embedding/EmbeddingService';
+import { brainRecallCache } from '@/modules/rag/retrieval/BrainRecallCache';
+import { rerankService } from '@/modules/rag/retrieval/Reranker';
+import { retriever } from '@/modules/rag/retrieval/Retriever';
+import type { JobContext } from '@/modules/workflow/core/JobContext';
+import { KeywordRetrieveStep } from '@/modules/workflow/steps/rag/KeywordRetrieveStep';
+import { RerankMergeStep } from '@/modules/workflow/steps/rag/RerankMergeStep';
+import { VectorRetrieveStep } from '@/modules/workflow/steps/rag/VectorRetrieveStep';
+import { SelectRecallStep } from '@/modules/workflow/steps/rag/SelectRecallStep';
+import { EntityRelationRecall, normalizeEntityRelations } from '@/modules/rag/retrieval/EntityRelations';
+import { scoreAndSort } from '@/modules/rag/retrieval/HybridScorer';
+import { extractRecallTerms, matchKey } from '@/modules/memory/EntityScanner';
+import { useMemoryStore } from '@/state/memoryStore';
+
+const chatId = 'test_retrieval_accuracy';
+let config: RecallConfig;
+let tavern: any;
+
+function eventNode(id: string, role = 'Alice', timestamp = 1): EventNode {
+    return {
+        id,
+        summary: '事件-' + id,
+        timestamp,
+        level: 0,
+        is_embedded: false,
+        is_archived: true,
+        significance_score: 0.6,
+        source_range: { start_index: 1, end_index: 2 },
+        structured_kv: {
+            event: id,
+            role: [role],
+            location: [],
+            time_anchor: '',
+            logic: [],
+            causality: ''
+        }
+    };
+}
+function entityNode(id: string, name: string, timestamp = 1): EntityNode {
+    return {
+        id,
+        name,
+        type: 'char',
+        aliases: [],
+        is_archived: true,
+        last_updated_at: timestamp,
+        description: '完整设定-' + id,
+        profile: { identity: '角色', description: '简略介绍' }
+    };
+}
+function job(
+    input: JobContext['input'],
+    data: Record<string, any> = {}
+): JobContext {
+    return {
+        id: 'accuracy',
+        trigger: 'manual',
+        config: {},
+        input,
+        data,
+        metadata: { startTime: Date.now(), stepsExecuted: [] }
+    };
+}
+
+beforeEach(async () => {
+    vi.restoreAllMocks();
+    config = {
+        ...DEFAULT_RECALL_CONFIG,
+        useEmbedding: false,
+        useRerank: false,
+        usePreprocessing: false,
+        brainRecall: { ...DEFAULT_BRAIN_RECALL_CONFIG },
+        keywordTopK: { events: 3, entities: 3 }
+    };
+    tavern = {
+        chatId,
+        chat: [],
+        characters: [],
+        extensionSettings: {
+            engram: {
+                apiSettings: {
+                    recallConfig: config,
+                    vectorConfig: { source: 'openai', model: 'mock' }
+                }
+            }
+        }
+    };
+    vi.mocked(window.SillyTavern.getContext).mockReturnValue(tavern);
+    await useMemoryStore.getState().initChat();
+    const db = getDbForChat(chatId);
+    await db.events.clear();
+    await db.entities.clear();
+    brainRecallCache.hardReset();
+    brainRecallCache.setConfig({ ...DEFAULT_BRAIN_RECALL_CONFIG });
+    MacroService.clearCache();
+    vi.spyOn(WorldInfoService, 'getActivatedWorldInfo').mockResolvedValue('');
+    vi.spyOn(
+        WorldbookScannerService,
+        'getActivatedWorldInfo'
+    ).mockResolvedValue('');
+    vi.spyOn(EjsProcessor, 'processEJSMacros').mockImplementation(
+        async (items) => items
+    );
+    vi.spyOn(embeddingService, 'setConfig').mockImplementation(() => {});
+    vi.spyOn(embeddingService, 'embed').mockResolvedValue([1, 0]);
+    vi.spyOn(rerankService, 'rerank').mockResolvedValue([]);
+    vi.spyOn(RecallLogService, 'log').mockImplementation(() => {});
+});
+afterEach(() => {
+    MacroService.clearCache();
+    vi.restoreAllMocks();
+});
+
+describe('第一阶段召回准确性', () => {
+    it('关键词在实际布尔归档数据中优先保留本轮命中，避免数据库首条占位', async () => {
+        config.keywordTopK = { events: 1, entities: 1 };
+        await getDbForChat(chatId).events.bulkPut([
+            eventNode('a-history', 'Bob', 999),
+            eventNode('z-current', 'Alice', 1)
+        ]);
+        await getDbForChat(chatId).entities.bulkPut([
+            entityNode('a-history-person', 'Bob', 999),
+            entityNode('z-current-person', 'Alice', 1)
+        ]);
+        const context = job({
+            query: 'Alice的事情',
+            scanContext: '此前在讨论Bob'
+        });
+        await new KeywordRetrieveStep().execute(context);
+        expect(
+            context.data!.keywordCandidates.map((item: any) => item.id)
+        ).toEqual(['z-current']);
+        expect(
+            context.data!.keywordEntityIds.map((item: any) => item.id)
+        ).toEqual(['z-current-person']);
+    });
+
+    it('仅关键词模式也能召回事件与完整归档实体，且不调用向量或重排 API', async () => {
+        config.enabled = false;
+        await getDbForChat(chatId).events.put(eventNode('event'));
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        const result = await retriever.search('Alice', undefined, {
+            skipContext: true
+        });
+        expect(result.nodes.map((item) => item.id)).toEqual(['event']);
+        expect(result.recalledEntities?.map((item) => item.id)).toEqual([
+            'alice'
+        ]);
+        expect(result.recalledEntities?.[0].description).toBe('完整设定-alice');
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+        await MacroService.refreshCacheWithNodes(
+            result.nodes,
+            result.recalledEntities || []
+        );
+        expect(MacroService.getEntityStates()).toContain('完整设定-alice');
+    });
+
+    it('可选向量服务失败时，仍保留关键词事件召回', async () => {
+        config.useEmbedding = true;
+        tavern.extensionSettings.engram.apiSettings.vectorConfig.retryConfig = {
+            maxAttempts: 1,
+            retryDelay: 0
+        };
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        vi.mocked(embeddingService.embed).mockRejectedValueOnce(
+            new Error('network error')
+        );
+        const result = await retriever.search('Alice', undefined, {
+            skipContext: true
+        });
+        expect(result.nodes.map((item) => item.id)).toEqual(['keyword']);
+        expect(embeddingService.embed).toHaveBeenCalledTimes(1);
+    });
+
+    it('合并先排序再限制候选，0.99 的向量事件不会被关键词占位挤掉', async () => {
+        config.keywordTopK = { events: 2, entities: 3 };
+        const context = job(
+            { query: 'Alice' },
+            {
+                recallConfig: config,
+                candidates: [
+                    { id: 'vector-best', summary: 'V', embeddingScore: 0.99 }
+                ],
+                keywordCandidates: [
+                    {
+                        id: 'old',
+                        summary: 'K0',
+                        keywordScore: 0.8,
+                        keywordCurrentMatches: 0
+                    },
+                    {
+                        id: 'current',
+                        summary: 'K1',
+                        keywordScore: 0.8,
+                        keywordCurrentMatches: 1
+                    }
+                ]
+            }
+        );
+        await new RerankMergeStep().execute(context);
+        expect(context.data!.candidates.map((item: any) => item.id)).toEqual([
+            'vector-best',
+            'current'
+        ]);
+        expect(context.data!.originalCandidateCount).toBe(3);
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('同一 ID 合并为一个候选，并保留关键词和向量两路信息', async () => {
+        const context = job(
+            { query: 'Alice' },
+            {
+                recallConfig: config,
+                candidates: [
+                    { id: 'shared', summary: 'S', embeddingScore: 0.95 }
+                ],
+                keywordCandidates: [
+                    {
+                        id: 'shared',
+                        summary: 'S',
+                        keywordScore: 0.8,
+                        keywordCurrentMatches: 2,
+                        node: eventNode('shared')
+                    }
+                ]
+            }
+        );
+        await new RerankMergeStep().execute(context);
+        expect(context.data!.candidates).toHaveLength(1);
+        expect(context.data!.candidates[0]).toMatchObject({
+            id: 'shared',
+            embeddingScore: 0.95,
+            keywordScore: 0.8,
+            keywordCurrentMatches: 2
+        });
+    });
+
+    it('向量查询保留长本轮输入及末尾意图，背景仅占独立预算', async () => {
+        config.useEmbedding = true;
+        const current = '😀'.repeat(650) + '请查最后约定的地点';
+        const background = '旧背景'.repeat(800) + '老地方是旧钟楼';
+        const context = job(
+            { query: current, intentContext: background },
+            { recallConfig: config }
+        );
+        await new VectorRetrieveStep().execute(context);
+        const embedded = vi.mocked(embeddingService.embed).mock.calls[0][0];
+        expect(embedded).toContain(current);
+        expect(embedded).toContain('老地方是旧钟楼');
+        expect([...embedded].length).toBeLessThan([...current].length + 650);
+    });
+
+    it('正式检索回溯最近消息时不重复本轮输入，指代背景仍进入查询', async () => {
+        config.useEmbedding = true;
+        const embeddedEvent = eventNode('embedded');
+        embeddedEvent.is_embedded = true;
+        embeddedEvent.embedding = [1, 0];
+        await getDbForChat(chatId).events.put(embeddedEvent);
+        const current = '他在老地方等我吗？';
+        tavern.chat = [
+            { is_user: false, mes: 'Alice之前在旧钟楼等候。' },
+            { is_user: false, mes: '老地方指的是旧钟楼。' },
+            { is_user: true, mes: current }
+        ];
+        await retriever.search(current);
+        const embedded = vi.mocked(embeddingService.embed).mock.calls[0][0];
+        expect(embedded.split(current)).toHaveLength(2);
+        expect(embedded).toContain('Alice');
+        expect(embedded).toContain('旧钟楼');
+    });
+
+    it('Agentic 事件裁决不合并关键词事件，但会携带完整实体', async () => {
+        await getDbForChat(chatId).events.bulkPut([
+            eventNode('keyword', 'Alice'),
+            eventNode('agentic', 'Bob')
+        ]);
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        const result = await retriever.agenticSearch(
+            [{ id: 'agentic', score: 0.9, reason: '相关背景' }],
+            { query: 'Alice' }
+        );
+        expect(result.agenticDecisionAccepted).toBe(true);
+        expect(result.nodes.map((item) => item.id)).toEqual(['agentic']);
+        expect(result.recalledEntities?.[0]).toMatchObject({
+            id: 'alice',
+            description: '完整设定-alice'
+        });
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('Agentic 有效空决策仍能召回实体，且不会补入关键词事件', async () => {
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        const result = await retriever.agenticSearch([], { query: 'Alice' });
+        expect(result.agenticDecisionAccepted).toBe(true);
+        expect(result.nodes).toEqual([]);
+        expect(result.recalledEntities?.map((item) => item.id)).toEqual([
+            'alice'
+        ]);
+    });
+
+    it('所有 Agentic ID 无效时明确允许兜底，重复 ID 只保留最高分', async () => {
+        await getDbForChat(chatId).events.put(eventNode('valid'));
+        expect(
+            (
+                await retriever.agenticSearch([
+                    { id: 'missing', score: 0.9, reason: '' }
+                ])
+            ).agenticDecisionAccepted
+        ).toBe(false);
+        const result = await retriever.agenticSearch([
+            { id: 'valid', score: 0.2, reason: '低分' },
+            { id: 'valid', score: 0.9, reason: '高分' }
+        ]);
+        expect(result.nodes.map((item) => item.id)).toEqual(['valid']);
+        expect(result.candidates?.[0]).toMatchObject({
+            embeddingScore: 0.9,
+            reason: '高分'
+        });
+    });
+
+    it('显式事件和实体在后续刷新中保持，显式空列表清除历史详情并覆盖类脑回退', async () => {
+        const event = eventNode('old');
+        await getDbForChat(chatId).events.put(event);
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        await MacroService.refreshCacheWithNodes([event], [{ id: 'alice' }]);
+        await MacroService.refreshEngramCache();
+        expect(MacroService.getSummaries()).toContain('事件-old');
+        expect(MacroService.getEntityStates()).toContain('完整设定-alice');
+        vi.spyOn(brainRecallCache, 'getShortTermSnapshot').mockReturnValue([
+            { id: 'old', category: 'event' },
+            { id: 'alice', category: 'entity' }
+        ] as any);
+        await MacroService.refreshCacheWithNodes([], []);
+        expect(MacroService.getSummaries()).toBe('');
+        expect(MacroService.getEntityStates()).not.toContain('完整设定-alice');
+    });
+
+    it('Agentic 类脑处理每轮仅执行一次，事件与实体类别正确', async () => {
+        config.brainRecall = {
+            ...DEFAULT_BRAIN_RECALL_CONFIG,
+            enabled: true,
+            workingLimit: 4,
+            eventWorkingLimit: 2,
+            entityWorkingLimit: 2
+        };
+        await getDbForChat(chatId).events.put(eventNode('selected'));
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        const nextRound = vi.spyOn(brainRecallCache, 'nextRound');
+        await retriever.agenticSearch(
+            [{ id: 'selected', score: 0.9, reason: '相关' }],
+            { query: 'Alice' }
+        );
+        expect(nextRound).toHaveBeenCalledTimes(1);
+        expect(brainRecallCache.getShortTermSnapshot()).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ id: 'selected', category: 'event' }),
+                expect.objectContaining({ id: 'alice', category: 'entity' })
+            ])
+        );
+    });
+
+    it('预览装配不推进类脑轮次或写入召回日志', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        await getDbForChat(chatId).events.put(eventNode('selected'));
+        const nextRound = vi.spyOn(brainRecallCache, 'nextRound');
+        await retriever.agenticSearch(
+            [{ id: 'selected', score: 0.9, reason: '' }],
+            { query: 'Alice', isManualTest: true }
+        );
+        expect(nextRound).not.toHaveBeenCalled();
+        expect(RecallLogService.log).not.toHaveBeenCalled();
+    });
+});
+
+it('关键词扫描不会把查询分区标签当成人物或事件触发词', async () => {
+    await getDbForChat(chatId).entities.bulkPut([
+        entityNode('alice', 'Alice'),
+        entityNode('label', 'Current')
+    ]);
+    await getDbForChat(chatId).events.bulkPut([
+        eventNode('alice-event', 'Alice'),
+        eventNode('label-event', 'Current')
+    ]);
+    const context = job({ query: 'Alice', scanContext: '此前在讨论Bob' });
+    await new KeywordRetrieveStep().execute(context);
+    expect(context.data!.keywordEntityIds.map((item: any) => item.id)).toEqual([
+        'alice'
+    ]);
+    expect(context.data!.keywordCandidates.map((item: any) => item.id)).toEqual(
+        ['alice-event']
+    );
+});
+
+it('Agentic 数据库读取后切换聊天会取消流程，不混入新聊天的实体或缓存', async () => {
+    const selected = eventNode('selected');
+    vi.spyOn(getDbForChat(chatId).events, 'bulkGet').mockImplementationOnce(
+        async () => {
+            tavern.chatId = 'another-chat';
+            return [selected];
+        }
+    );
+    const nextRound = vi.spyOn(brainRecallCache, 'nextRound');
+    await expect(
+        retriever.agenticSearch([{ id: 'selected', score: 0.9, reason: '' }], {
+            query: 'Alice'
+        })
+    ).rejects.toThrow('UserCancelled');
+    expect(nextRound).not.toHaveBeenCalled();
+});
+
+it('本轮只有指代时，最近人物和地点优先于更早背景中的同分事件', async () => {
+    config.keywordTopK = { events: 1, entities: 1 };
+    const older = eventNode('older', 'Bob', 999);
+    older.structured_kv.location = ['王宫'];
+    const recent = eventNode('recent', 'Alice', 1);
+    recent.structured_kv.location = ['旧钟楼'];
+    await getDbForChat(chatId).events.bulkPut([older, recent]);
+    await getDbForChat(chatId).entities.bulkPut([
+        entityNode('older-person', 'Bob', 999), entityNode('recent-person', 'Alice', 1)
+    ]);
+    const context = job({
+        query: '他在老地方吗？',
+        scanContext: 'Bob在王宫。Alice在旧钟楼。',
+        intentContext: 'Alice说老地方指旧钟楼。'
+    });
+    await new KeywordRetrieveStep().execute(context);
+    expect(context.data!.keywordCandidates.map((item: any) => item.id)).toEqual(['recent']);
+    expect(context.data!.keywordEntityIds.map((item: any) => item.id)).toEqual(['recent-person']);
+});
+
+it('旧配置缺少向量开关时不意外调用向量 API，仍保留关键词结果', async () => {
+    delete (config as Partial<RecallConfig>).useEmbedding;
+    await getDbForChat(chatId).events.put(eventNode('keyword'));
+    const result = await retriever.search('Alice', undefined, { skipContext: true });
+    expect(result.nodes.map(item => item.id)).toEqual(['keyword']);
+    expect(embeddingService.embed).not.toHaveBeenCalled();
+});
+
+it('模型增强词不能压过用户原文明确提及的人物', async () => {
+    config.keywordTopK = { events: 1, entities: 1 };
+    const current = eventNode('z-current', 'Alice', 1);
+    const enhanced = eventNode('a-enhanced', 'Bob', 999);
+    enhanced.structured_kv.location = ['王宫'];
+    await getDbForChat(chatId).events.bulkPut([current, enhanced]);
+    await getDbForChat(chatId).entities.bulkPut([
+        entityNode('current-person', 'Alice', 1), entityNode('enhanced-person', 'Bob', 999)
+    ]);
+    const context = job({ query: 'Alice', unifiedQueries: ['Bob在王宫的经历'] });
+    await new KeywordRetrieveStep().execute(context);
+    expect(context.data!.keywordCandidates.map((item: any) => item.id)).toEqual(['z-current']);
+    expect(context.data!.keywordEntityIds.map((item: any) => item.id)).toEqual(['current-person']);
+});
+
+describe('第二阶段相关性与关联筛选', () => {
+    it('同一人物的多个事件，优先召回本轮明确的钟楼约定，而非最新无关经历', async () => {
+        config.keywordTopK = { events: 1, entities: 3 };
+        const promise = eventNode('promise', '艾莉丝', 1);
+        promise.structured_kv.event = '旧钟楼约定';
+        promise.structured_kv.causality = '艾莉丝答应在旧钟楼兑现约定';
+        const meal = eventNode('meal', '艾莉丝', 999);
+        meal.structured_kv.event = '午餐';
+        await getDbForChat(chatId).events.bulkPut([meal, promise]);
+        const result = await retriever.search('找艾莉丝兑现旧钟楼约定', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['promise']);
+        expect(result.candidates?.[0].reason).toContain('事件标题完整匹配');
+        expect(result.candidates?.[0].keywordEvidence.source).toBe('current');
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('没有人物地点匹配时，也能根据事件主题找到旧约定', async () => {
+        const promise = eventNode('promise', 'Bob');
+        promise.structured_kv.event = '取回怀表';
+        await getDbForChat(chatId).events.put(promise);
+        const result = await retriever.search('之前取回怀表的事情', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['promise']);
+        expect(result.candidates?.[0].keywordEvidence.current.topics).toContain('怀表');
+    });
+
+    it('摘要中的独有物品能召回，所有事件共有的普通词会被降权过滤', async () => {
+        const events = ['one', 'two', 'three', 'four'].map(id => eventNode(id, 'Bob'));
+        events.forEach(event => event.summary = '在这里进行普通讨论');
+        events[0].summary += '，并发现红宝石';
+        await getDbForChat(chatId).events.bulkPut(events);
+        const gem = await retriever.search('红宝石', undefined, { skipContext: true });
+        expect(gem.nodes.map(event => event.id)).toEqual(['one']);
+        const generic = await retriever.search('普通讨论', undefined, { skipContext: true });
+        expect(generic.nodes).toEqual([]);
+        expect(generic.filteredRecalls?.some(item => item.reason === '相关性低于最终阈值')).toBe(true);
+    });
+
+    it('英文名称采用词边界，Ann 不会因 Anna 被误唤醒', async () => {
+        await getDbForChat(chatId).events.put(eventNode('ann', 'Ann'));
+        await getDbForChat(chatId).entities.put(entityNode('ann', 'Ann'));
+        const result = await retriever.search('Anna在哪里', undefined, { skipContext: true });
+        expect(result.nodes).toEqual([]);
+        expect(result.recalledEntities).toEqual([]);
+    });
+
+    it.each([
+        { relations: { Leon: { type: 'friend' } } },
+        { relations: [{ target: 'Leon', type: 'friend' }] },
+        { relations: { Leon: 'friend' } }
+    ])('兼容已有关系格式，仅扩展一层并传入完整归档实体：%j', async ({ relations }) => {
+        const alice = entityNode('alice', 'Alice');
+        alice.profile.relations = relations;
+        const leon = entityNode('leon', 'Leon');
+        leon.profile.relations = { Bob: { type: 'friend' } };
+        await getDbForChat(chatId).entities.bulkPut([alice, leon, entityNode('bob', 'Bob')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice', 'leon']);
+        expect(result.recalledEntities?.[1]._recallReason).toContain('Alice → friend → Leon');
+        expect(result.relationTraces?.[0].status).toBe('expanded');
+        await MacroService.refreshCacheWithNodes(result.nodes, result.recalledEntities);
+        expect(MacroService.getEntityStates()).toContain('完整设定-leon');
+        expect(MacroService.getEntityStates()).not.toContain('完整设定-bob');
+        expect((await getDbForChat(chatId).entities.get('alice'))?.profile.relations).toEqual(relations);
+    });
+
+    it('空值、格式错误和不存在的关系目标不会创建实体或中断召回', async () => {
+        expect(normalizeEntityRelations(null)).toEqual([]);
+        expect(normalizeEntityRelations('Leon')).toEqual([]);
+        expect(normalizeEntityRelations([null, 1, { target: ' ' }])).toEqual([]);
+        const alice = entityNode('alice', 'Alice');
+        alice.profile.relations = { Missing: { type: 'friend' }, Broken: null };
+        await getDbForChat(chatId).entities.put(alice);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+        expect(result.relationTraces?.[0].reason).toBe('目标实体不存在');
+        expect(await getDbForChat(chatId).entities.count()).toBe(1);
+    });
+
+    it('重复别名不任选一个目标；明确名称优先于别名', () => {
+        const alice = entityNode('alice', 'Alice');
+        alice.profile.relations = { 同伴: { type: 'friend' }, Leon: { type: 'ally' } };
+        const leon = entityNode('leon', 'Leon'); leon.aliases = ['同伴'];
+        const bob = entityNode('bob', 'Bob'); bob.aliases = ['同伴', 'Leon'];
+        const recall = new EntityRelationRecall([alice, leon, bob]);
+        const sources = { current: 'Alice', recent: '', background: '', enhanced: '' };
+        const result = recall.expand(recall.match(sources), 'Alice', 2, 5);
+        expect(result.candidates.map(entity => entity.id)).toEqual(['leon']);
+        expect(result.traces.some(trace => trace.reason === '目标名称或别名存在歧义')).toBe(true);
+        expect(recall.match({ ...sources, current: '同伴' })).toEqual([]);
+    });
+
+    it('兼容逗号别名、大小写和目标两端空格', () => {
+        const alice = entityNode('alice', 'Alice'); alice.aliases = ['小艾，艾莉丝'];
+        alice.profile.relations = [{ target: ' lEoN ', type: 'friend' }];
+        const recall = new EntityRelationRecall([alice, entityNode('leon', 'Leon')]);
+        const matched = recall.match({ current: '艾莉丝', recent: '', background: '', enhanced: '' });
+        expect(matched[0].id).toBe('alice');
+        expect(recall.expand(matched, '艾莉丝', 2, 5).candidates[0].id).toBe('leon');
+    });
+
+    it('泛化别名和增强词命中不会继续扩展关系；最近明确人物可用于指代', () => {
+        const alice = entityNode('alice', 'Alice'); alice.aliases = ['顾问'];
+        alice.profile.relations = { Leon: { type: 'friend' } };
+        const recall = new EntityRelationRecall([alice, entityNode('leon', 'Leon')]);
+        const sources = { current: '顾问', recent: '', background: '', enhanced: '' };
+        expect(recall.expand(recall.match(sources), sources.current, 2, 5).candidates).toEqual([]);
+        expect(recall.expand(recall.match({ ...sources, current: '他呢', enhanced: 'Alice' }), '他呢', 2, 5).candidates).toEqual([]);
+        expect(recall.expand(recall.match({ ...sources, current: '他呢', recent: 'Alice说过这件事' }), '他呢', 2, 5).candidates[0].id).toBe('leon');
+        const mixed = recall.match({ ...sources, recent: 'Alice说过这件事' });
+        expect(mixed[0].source).toBe('recent');
+        expect(recall.expand(mixed, '顾问', 2, 5).candidates[0].id).toBe('leon');
+    });
+
+    it('按本轮关系需求排序，并同时执行单实体与关联总限额', () => {
+        const alice = entityNode('alice', 'Alice');
+        alice.profile.relations = { Bob: { type: 'friend' }, Leon: { type: 'master' }, Charlie: { type: 'enemy' } };
+        const recall = new EntityRelationRecall([alice, ...['Bob', 'Leon', 'Charlie'].map(name => entityNode(name.toLowerCase(), name))]);
+        const seeds = recall.match({ current: 'Alice的师父是谁', recent: '', background: '', enhanced: '' });
+        const one = recall.expand(seeds, 'Alice的师父是谁', 1, 5);
+        expect(one.candidates.map(entity => entity.id)).toEqual(['leon']);
+        expect(one.traces.filter(trace => trace.reason === '超过单个实体的关联限额')).toHaveLength(2);
+        const total = recall.expand(seeds, 'Alice的师父是谁', 3, 1);
+        expect(total.candidates.map(entity => entity.id)).toEqual(['leon']);
+        expect(total.traces.filter(trace => trace.reason === '超过关联实体总限额')).toHaveLength(2);
+    });
+
+    it('新增关联开关关闭后仍保留直接匹配实体', async () => {
+        config.relationRecall = { enabled: false };
+        const alice = entityNode('alice', 'Alice'); alice.profile.relations = { Leon: { type: 'friend' } };
+        await getDbForChat(chatId).entities.bulkPut([alice, entityNode('leon', 'Leon')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+    });
+
+    it('最终事件上限与候选 TopK 独立，淘汰原因进入日志且注入只包含入选事件', async () => {
+        config.keywordTopK = { events: 5, entities: 3 };
+        config.selection = { eventLimit: 1, maxTokens: 0 };
+        await getDbForChat(chatId).events.bulkPut([eventNode('one'), eventNode('two')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes).toHaveLength(1);
+        expect(result.selectionStats?.candidateEvents).toBe(2);
+        expect(result.filteredRecalls?.[0].reason).toBe('超过最终事件数量');
+        expect(vi.mocked(RecallLogService.log).mock.calls[0][0].filteredRecalls?.[0].reason).toBe('超过最终事件数量');
+        await MacroService.refreshCacheWithNodes(result.nodes, []);
+        expect(MacroService.getSummaries()).toContain(result.nodes[0].summary);
+        expect(MacroService.getSummaries()).not.toContain('事件-' + result.filteredRecalls![0].id);
+    });
+
+    it('按宿主 Token 计数分配预算，事件和直接实体交替，关联最后', async () => {
+        tavern.getTokenCountAsync = vi.fn(async () => 40);
+        config.selection = { eventLimit: 12, entityLimit: 8, maxTokens: 90, minScore: 0 };
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: ['one', 'two'].map(id => ({ id, summary: id, node: eventNode(id), keywordScore: 0.8 })),
+            recalledEntities: [
+                { ...entityNode('alice', 'Alice'), _keywordScore: 0.9, _recallSource: 'current' },
+                { ...entityNode('leon', 'Leon'), _keywordScore: 0.72, _recallSource: 'relation' }
+            ] });
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates.map((event: any) => event.id)).toEqual(['one']);
+        expect(context.data!.recalledEntities.map((entity: any) => entity.id)).toEqual(['alice']);
+        expect(context.data!.selectionStats.tokens).toBe(80);
+        expect(context.data!.filteredRecalls.every((item: any) => item.reason === '超过召回 Token 预算')).toBe(true);
+    });
+
+    it('相同摘要和时间合并，不同时间的同类事件仍保留', async () => {
+        config.selection = { eventLimit: 0, maxTokens: 0 };
+        const events = ['one', 'two', 'three'].map(id => eventNode(id));
+        events.forEach(event => { event.summary = 'Alice来到钟楼'; event.structured_kv.event = '钟楼会面'; event.structured_kv.time_anchor = '约定后第1天'; });
+        events[2].structured_kv.time_anchor = '约定后第2天';
+        await getDbForChat(chatId).events.bulkPut(events);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes).toHaveLength(2);
+        expect(new Set(result.nodes.map(event => event.structured_kv.time_anchor)).size).toBe(2);
+        expect(result.filteredRecalls?.some(item => item.reason === '重复事件内容')).toBe(true);
+    });
+
+    it('锁定记录与有效 Agentic 事件不被本地阈值、数量和预算否决', async () => {
+        config.selection = { eventLimit: 1, maxTokens: 1, minScore: 1 };
+        const one = eventNode('one'); one.is_locked = true;
+        await getDbForChat(chatId).events.bulkPut([one, eventNode('two')]);
+        const keyword = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(keyword.nodes.map(event => event.id)).toEqual(['one']);
+        const agentic = await retriever.agenticSearch([
+            { id: 'one', score: 0.2, reason: '需要核对的旧事实' },
+            { id: 'two', score: 0.1, reason: '必要背景' }
+        ], { query: 'Bob' });
+        expect(agentic.agenticDecisionAccepted).toBe(true);
+        expect(agentic.nodes.map(event => event.id)).toEqual(['one', 'two']);
+        const manual = await retriever.agenticSearch([{ id: 'two', score: 0.1, reason: '手动确认' }],
+            { query: 'Bob', mode: 'hybrid', isManualTest: true });
+        expect(manual.nodes.map(event => event.id)).toEqual(['two']);
+    });
+
+    it('Agentic 空事件决策也可以补充关联实体，不补关键词事件或调用向量', async () => {
+        const alice = entityNode('alice', 'Alice'); alice.profile.relations = [{ target: 'Leon', type: 'friend' }];
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        await getDbForChat(chatId).entities.bulkPut([alice, entityNode('leon', 'Leon')]);
+        const result = await retriever.agenticSearch([], { query: 'Alice' });
+        expect(result.agenticDecisionAccepted).toBe(true);
+        expect(result.nodes).toEqual([]);
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice', 'leon']);
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('混合模式保留高相关向量候选，不改数据库向量且只生成一次查询向量', async () => {
+        config.useEmbedding = true;
+        config.keywordTopK = { events: 2, entities: 3 };
+        const semantic = eventNode('semantic', 'Bob'); semantic.is_embedded = true; semantic.embedding = [1, 0];
+        await getDbForChat(chatId).events.bulkPut([semantic, eventNode('keyword')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['semantic', 'keyword']);
+        expect(result.candidates?.[0].embeddingScore).toBe(1);
+        expect((await getDbForChat(chatId).events.get('semantic'))?.embedding).toEqual([1, 0]);
+        expect(embeddingService.embed).toHaveBeenCalledTimes(1);
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('重排的辅助权重不会让弱候选压过明显相关的基础结果，0 权重保持原排序', () => {
+        const candidates = [{ id: 'strong', summary: '', embeddingScore: 0.9, rerankScore: 0.1 },
+            { id: 'weak', summary: '', keywordScore: 0.5, rerankScore: 1 }];
+        expect(scoreAndSort(candidates, 0.5, 0.15).map(event => event.id)).toEqual(['strong', 'weak']);
+        expect(scoreAndSort(candidates, 0.5, 0)[0].hybridScore).toBe(0.9);
+        expect(scoreAndSort(candidates, 0.5, 100)[0].hybridScore).toBeLessThanOrEqual(1);
+    });
+
+    it('纯关键词也可选重排；API 返回全零占位时保持本地结果', async () => {
+        config.useRerank = true;
+        vi.spyOn(rerankService, 'isEnabled').mockReturnValue(true);
+        vi.mocked(rerankService.rerank).mockResolvedValue([{ index: 0, relevance_score: 0 }]);
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['keyword']);
+        expect(result.candidates?.[0].hybridScore).toBe(result.candidates?.[0].keywordScore);
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).toHaveBeenCalledTimes(1);
+    });
+
+    it('0 重排权重无需调用 API，省略第二阶段配置仍能使用默认值', async () => {
+        config.useRerank = true; config.rerankWeight = 0;
+        delete config.relationRecall; delete config.selection;
+        vi.spyOn(rerankService, 'isEnabled').mockReturnValue(true);
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['keyword']);
+        expect(result.selectionStats?.maxTokens).toBe(4000);
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('固定剧情时间锚点可以辅助检索，排序不把录入时间当作剧情日期', async () => {
+        config.keywordTopK = { events: 1, entities: 3 };
+        const first = eventNode('first', 'Alice', 999);
+        first.structured_kv.time_anchor = '钟楼约定后第1天';
+        const second = eventNode('second', 'Alice', 1);
+        second.structured_kv.time_anchor = '钟楼约定后第2天';
+        await getDbForChat(chatId).events.bulkPut([first, second]);
+        const result = await retriever.search('Alice在钟楼约定后第2天做了什么', undefined, { skipContext: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['second']);
+        expect(result.candidates?.[0].reason).toContain('固定时间锚点匹配');
+    });
+
+    it('旧环境没有原生分词时能降级，已有正则触发仍生效', () => {
+        vi.spyOn(Intl, 'Segmenter').mockImplementation(() => { throw new Error('unused'); });
+        // 显式模拟旧浏览器属性缺失，结束后由 restoreAllMocks 恢复。
+        Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined });
+        expect(extractRecallTerms('旧钟楼取回怀表')).toContain('怀表');
+        expect(extractRecallTerms('please meet Alice')).toContain('alice');
+        expect(matchKey('我提到了艾莉丝', '/艾莉[丝斯]/i', true)).toBe(true);
+    });
+
+    it('直接命中占满实体 TopK 时，关联不能挤掉直接实体且日志说明原因', async () => {
+        config.keywordTopK = { events: 3, entities: 1 };
+        const alice = entityNode('alice', 'Alice'); alice.profile.relations = { Leon: { type: 'friend' } };
+        await getDbForChat(chatId).entities.bulkPut([alice, entityNode('leon', 'Leon')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+        expect(result.relationTraces?.[0].reason).toContain('优先保留直接命中');
+    });
+
+    it('最终实体限额和 Token 预算可关闭，候选保留上限仍有效', async () => {
+        config.selection = { eventLimit: 0, entityLimit: 0, maxTokens: 0, minScore: 0 };
+        config.keywordTopK = { events: 3, entities: 3 };
+        const alice = entityNode('alice', 'Alice'); alice.profile.relations = { Leon: { type: 'friend' } };
+        await getDbForChat(chatId).entities.bulkPut([alice, entityNode('leon', 'Leon')]);
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.recalledEntities).toHaveLength(2);
+        expect(result.selectionStats?.maxTokens).toBe(0);
+    });
+
+    it('Token 计数等待期间切换聊天，不提交结果或日志', async () => {
+        await getDbForChat(chatId).events.put(eventNode('keyword'));
+        tavern.getTokenCountAsync = vi.fn(async () => { tavern.chatId = 'switched'; return 10; });
+        const result = await retriever.search('Alice', undefined, { skipContext: true });
+        expect(result.nodes).toEqual([]);
+        expect(RecallLogService.log).not.toHaveBeenCalled();
+    });
+
+    it('关闭关键词事件或把其候选设为 0，仍保留独立向量召回', async () => {
+        config.useEmbedding = true;
+        config.keywordTopK = { events: 0, entities: 3 };
+        const event = eventNode('semantic', 'Bob'); event.is_embedded = true; event.embedding = [1, 0];
+        await getDbForChat(chatId).events.put(event);
+        expect((await retriever.search('Alice', undefined, { skipContext: true })).nodes.map(event => event.id)).toEqual(['semantic']);
+        config.enableEventKeyword = false;
+        expect((await retriever.search('Alice', undefined, { skipContext: true })).nodes.map(event => event.id)).toEqual(['semantic']);
+    });
+
+    it('常见本轮人物的匹配优先于最近背景的完整事件标题', async () => {
+        config.keywordTopK = { events: 1, entities: 3 };
+        const events = ['one', 'two', 'three'].map(id => eventNode(id, 'Alice'));
+        const old = eventNode('old', 'Bob'); old.structured_kv.event = 'Bob的旧钟楼约定';
+        await getDbForChat(chatId).events.bulkPut([...events, old]);
+        const context = job({ query: 'Alice', intentContext: 'Bob的旧钟楼约定' });
+        await new KeywordRetrieveStep().execute(context);
+        expect(context.data!.keywordCandidates[0].node.structured_kv.role).toEqual(['Alice']);
+    });
+
+    it('类脑加成不能使弱相关词越过最终阈值，衰减不会否决有效向量候选', async () => {
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: [
+                { id: 'weak', summary: '弱匹配', node: eventNode('weak'), keywordScore: 0.25, hybridScore: 0.9 },
+                { id: 'vector', summary: '相关语义', node: eventNode('vector'), embeddingScore: 0.4, hybridScore: 0.25 }
+            ] });
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates.map((event: any) => event.id)).toEqual(['vector']);
+    });
+});

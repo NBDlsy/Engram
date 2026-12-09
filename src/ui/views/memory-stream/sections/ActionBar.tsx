@@ -1,5 +1,5 @@
 import { MacroService } from '@/integrations/tavern';
-import { ArrowDownUp, Database, FileText, Filter, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowDownUp, CopyCheck, Database, FileText, Filter, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
 import React from 'react';
 import type { SortOrder, ViewTab } from '../hooks/useMemoryStream';
 
@@ -27,6 +27,7 @@ interface ActionBarProps {
     onMobileActionsToggle: () => void;
     onMobileActionsClose: () => void;
     onCreate?: () => void;
+    onSelectDuplicates: () => void;
 }
 
 export const ActionBar: React.FC<ActionBarProps> = ({
@@ -51,6 +52,7 @@ export const ActionBar: React.FC<ActionBarProps> = ({
     onMobileActionsToggle,
     onMobileActionsClose,
     onCreate,
+    onSelectDuplicates,
 }) => {
 
     const handlePreviewOpen = () => {
@@ -82,9 +84,22 @@ export const ActionBar: React.FC<ActionBarProps> = ({
             </button>
 
             {/* 批量删除 */}
+            {viewTab === 'list' && (
+                <button
+                    onClick={onSelectDuplicates}
+                    disabled={isLoading || hasChanges}
+                    aria-label="选中重复"
+                    className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs whitespace-nowrap text-muted-foreground hover:text-foreground rounded transition-colors disabled:opacity-50"
+                    title="选中来源楼层和内容相同的多余副本，核对后可批量删除"
+                >
+                    <CopyCheck size={14} />
+                    选中重复
+                </button>
+            )}
             {checkedCount > 0 && (
                 <button
                     onClick={onBatchDelete}
+                    aria-label={`删除选中项目 (${checkedCount})`}
                     className="flex items-center gap-1 px-2 py-1.5 text-xs text-destructive hover:bg-destructive/10 rounded-md transition-colors"
                 >
                     <Trash2 size={12} />

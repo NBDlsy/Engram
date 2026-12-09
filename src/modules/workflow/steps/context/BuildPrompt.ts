@@ -107,8 +107,8 @@ export class BuildPrompt implements IStep {
             // 简单字符串替换 (全局)
             // 注意: key 应该包含 {{}}，或者我们在 replace 时加上
             const regex = new RegExp(key.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`), 'g');
-            systemPrompt = systemPrompt.replace(regex, value);
-            userPrompt = userPrompt.replace(regex, value);
+            systemPrompt = systemPrompt.replace(regex, () => value);
+            userPrompt = userPrompt.replace(regex, () => value);
         }
 
         // 4. 变量映射 (从 FetchContext 获取的数据)
@@ -140,6 +140,9 @@ export class BuildPrompt implements IStep {
             '{{chatHistory}}': contextData.chatHistory,
             '{{engramSummaries}}': contextData.engramSummaries,
             '{{engramEntityStates}}': contextData.engramEntityStates, // V1.0.0: 实体状态
+            '{{engramCurrentContext}}': contextData.engramCurrentContext,
+            '{{engramIndex}}': contextData.engramIndex,
+            '{{engramActiveEvents}}': contextData.engramActiveEvents,
             '{{targetSummaries}}': contextData.targetSummaries, // V1.2.1 New Trigger Variable
             '{{worldbookContext}}': contextData.worldbookContext,
             '{{context}}': contextData.context || contextData.worldbookContext,
@@ -160,11 +163,14 @@ export class BuildPrompt implements IStep {
                 userPrompt = userPrompt.split(key).join(value);
             }
         }
+        if (contextData.engramCurrentContext && !template.userPromptTemplate.includes('{{engramCurrentContext}}')
+            && !template.systemPrompt.includes('{{engramCurrentContext}}')) {
+            userPrompt += '\n\n【当前剧情状态，计划时间与实际时间推进分别判断】\n' + contextData.engramCurrentContext;
+        }
 
         // 保存结果之前，调用酒馆原生宏替换 (处理 {{time}}, {{date}}, {{user}} 等标准宏)
         // 注意：我们必须先做上面的手动替换，因为 {{chatHistory}} 等变量在 Batch 模式下是特定的，不能用全局宏
         try {
-            // @ts-expect-error
             const stContext = window.SillyTavern?.getContext?.() as any;
             const substituteParams = stContext?.substituteParams;
             if (typeof substituteParams === 'function') {

@@ -12,6 +12,7 @@ import {
     ArrowDownToLine,
     ChevronDown,
     Download,
+    Gauge,
     Maximize2,
     Minimize2,
     Search,
@@ -26,18 +27,20 @@ import { Logger, LogLevelConfig, ALL_MODULES } from "@/core/logger";
 import { LogEntryItem, LogGroup, groupLogsByModule } from './LogEntryItem';
 import { ModelLog } from './ModelLog';
 import { RecallLog } from './RecallLog';
+import { RecallBenchmarkPanel } from './RecallBenchmarkPanel';
 import type { Tab } from "@/ui/components/layout/TabPills";
 import { LayoutTabs } from "@/ui/components/layout/LayoutTabs";
 import { Divider } from "@/ui/components/layout/Divider";
 
 // Tab 类型
-type TabType = 'runtime' | 'model' | 'recall';
+type TabType = 'runtime' | 'model' | 'recall' | 'benchmark';
 
 // Tab 配置
 const TABS: Tab[] = [
     { icon: <Terminal size={14} />, id: 'runtime', label: '运行日志' },
     { icon: <Zap size={14} />, id: 'model', label: '模型日志' },
     { icon: <Target size={14} />, id: 'recall', label: '召回日志' },
+    { icon: <Gauge size={14} />, id: 'benchmark', label: '召回基准测试' },
 ];
 
 // Tab 信息映射
@@ -45,6 +48,7 @@ const TAB_INFO: Record<TabType, { title: string; subtitle: string }> = {
     model: { subtitle: '查看 LLM 调用记录', title: '模型日志' },
     recall: { subtitle: '查看 RAG 召回记录', title: '召回日志' },
     runtime: { subtitle: '查看系统运行时日志', title: '运行日志' },
+    benchmark: { subtitle: '手动测试千条、万条记忆的本地检索性能与准确率', title: '召回基准测试' },
 };
 
 // V0.9.10: 模块列表自动生成（不再硬编码）
@@ -55,7 +59,7 @@ interface DevLogProps {
 }
 
 export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
-    const [activeTab, setActiveTab] = useState<TabType>(initialTab || 'runtime');
+    const [activeTab, setActiveTab] = useState<TabType>(initialTab && TABS.some(tab => tab.id === initialTab) ? initialTab : 'runtime');
     const currentInfo = TAB_INFO[activeTab];
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [filteredLogs, setFilteredLogs] = useState<LogEntry[]>([]);
@@ -73,12 +77,13 @@ export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
 
     // 初始化和订阅日志
     useEffect(() => {
+        if (activeTab !== 'runtime') {return;}
         setLogs(Logger.getLogs());
-        const unsubscribe = Logger.subscribe((entry) => {
-            setLogs((prev) => [...prev, entry]);
+        const unsubscribe = Logger.subscribe(() => {
+            setLogs(Logger.getLogs());
         });
         return () => unsubscribe();
-    }, []);
+    }, [activeTab]);
 
     // 过滤日志
     useEffect(() => {
@@ -302,6 +307,7 @@ export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
                     <RecallLog />
                 </div>
             )}
+            {activeTab === 'benchmark' && <RecallBenchmarkPanel />}
         </div>
     );
 };

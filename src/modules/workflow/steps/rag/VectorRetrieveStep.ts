@@ -5,11 +5,13 @@ import { tryGetDbForChat } from '@/data/db';
 import { getCurrentChatId } from '@/integrations/tavern';
 import { embeddingService } from '@/modules/rag/embedding/EmbeddingService';
 import type { ScoredEvent } from '@/modules/rag/retrieval/HybridScorer';
+import { buildRecallQuery } from '@/modules/rag/retrieval/QueryBuilder';
 import type { JobContext } from '../../core/JobContext';
 import type { IStep, RetryConfig } from '../../core/Step';
 
 export class VectorRetrieveStep implements IStep {
     name = 'VectorRetrieveStep';
+    ignoreFailure = true; // 重试耗尽时仍使用已检出的关键词候选。
 
     get retry(): RetryConfig {
         const vectorConfig = SettingsManager.get('apiSettings')?.vectorConfig;
@@ -32,13 +34,14 @@ export class VectorRetrieveStep implements IStep {
     async execute(context: JobContext): Promise<void> {
         // Ensure context.data is initialized
         context.data = context.data || {};
+        context.data.candidates = [];
 
         // P0 Fix: 不再暴力抛错，改为在后文根据 fallback 逻辑判断
         const query = (context.input?.query as string) || '';
         const unifiedQueries = context.input?.unifiedQueries as string[] | undefined;
 
         const apiSettings = SettingsManager.get('apiSettings');
-        const config = apiSettings?.recallConfig || DEFAULT_RECALL_CONFIG;
+        const config = { ...(apiSettings?.recallConfig || DEFAULT_RECALL_CONFIG), ...context.data.recallConfig };
 
         // 如果未启用向量检索，则跳过 (但不清空 keyword 结果)
         if (!config.useEmbedding || !config.enabled) {
@@ -80,28 +83,14 @@ export class VectorRetrieveStep implements IStep {
                 return;
             }
 
-            // V1.0.3: 优先使用 unifiedQueries 第一条，否则使用 userInput
-            const isFallbackFromChat = !unifiedQueries || unifiedQueries.length === 0;
-            const rawQuery = !isFallbackFromChat ? unifiedQueries![0] : query;
-
-            // P2 Fix: 使用字符级安全的截断方式，防止 Emoji/多字节字符截断损坏
-            const maxLength = isFallbackFromChat ? 300 : 500;
-            const searchQuery = [...rawQuery].length > maxLength
-                ? [...rawQuery].slice(0, maxLength).join('') + "..."
-                : rawQuery;
-
-            if ([...rawQuery].length > maxLength) {
-                Logger.debug(LogModule.RAG_RETRIEVE, `VectorRetrieveStep: 查询过长，已裁剪至 ${maxLength} 字符`, {
-                    isFallback: isFallbackFromChat,
-                    originalLength: rawQuery.length
-                });
-            }
-
+            const searchQuery = buildRecallQuery(
+                query, unifiedQueries, context.input?.intentContext as string | undefined
+            );
             queryVector = await embeddingService.embed(searchQuery);
         } catch (error: any) {
             Logger.warn(LogModule.RAG_RETRIEVE, '生成查询向量失败', { error: error.message });
             // P2 Update: 为了让 WorkflowEngine 触发重试逻辑，这里需要向上抛出而不是静默吞没
-            // 如果所有的重试都失败了，WorkflowEngine 会中断整个 Workflow，这比悄悄生成低质量回复更好
+            // 重试耗尽后保留关键词路径，避免可选向量通道中断完整召回。
             throw error;
         }
 
@@ -121,7 +110,7 @@ export class VectorRetrieveStep implements IStep {
             embeddedEvents += 1;
 
             const similarity = embeddingService.cosineSimilarity(queryVector, event.embedding);
-            if (similarity < threshold) {
+            if (!Number.isFinite(similarity) || similarity < threshold) {
                 return;
             }
 

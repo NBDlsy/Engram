@@ -43,10 +43,10 @@ export class HistoryTask implements IBatchTaskHandler {
         const bufferSize = summarizerConfig.bufferSize || 0;
         const maxProcessableFloor = currentFloor - bufferSize;
         const targetEnd = this.endFloor ?? Math.max(0, maxProcessableFloor);
-        const floorRange = Math.max(0, targetEnd - this.startFloor);
+        const floorRange = Math.max(0, targetEnd - this.startFloor + 1);
 
         const summaryInterval = summarizerConfig.floorInterval || 10;
-        const entityInterval = targetTypes.has('summary') ? summaryInterval : (entityConfig.floorInterval || 50);
+        const entityInterval = entityConfig.floorInterval || 50;
 
         const summaryTasksCount = targetTypes.has('summary') ? Math.ceil(floorRange / summaryInterval) : 0;
         const entityTasksCount = (targetTypes.has('entity') && entityConfig.enabled) ? Math.ceil(floorRange / entityInterval) : 0;
@@ -171,7 +171,7 @@ export class HistoryTask implements IBatchTaskHandler {
         let processedFloors = 0;
 
         const startBase = task.floorRange.start;
-        const totalToProcess = task.floorRange.end - startBase;
+        const totalToProcess = task.floorRange.end - startBase + 1;
 
         // 我们改为基于当前任务定义的范围进行循环，而不是全局状态
         while (processedFloors < totalToProcess) {
@@ -213,7 +213,7 @@ export class HistoryTask implements IBatchTaskHandler {
         const entityInterval = entityBuilder.getConfig().floorInterval || 50;
         let processedFloors = 0;
 
-        while (processedFloors < task.floorRange.end - task.floorRange.start) {
+        while (processedFloors < task.floorRange.end - task.floorRange.start + 1) {
             if (checkStopSignal()) {return;}
 
             const startBase = task.floorRange.start;

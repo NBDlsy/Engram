@@ -20,6 +20,8 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
         const newConfig = { ...config, ...updates };
         onChange(newConfig);
     };
+    const keywordEnabled = config.useKeywordRecall !== false;
+    const canRerank = !config.useAgenticRAG && (config.useEmbedding || (keywordEnabled && config.enableEventKeyword !== false));
 
     return (
         <div className="space-y-6 animate-in fade-in slide-in-from-right-4 duration-500">
@@ -62,7 +64,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                             />
                         </div>
                         <p className="text-xs text-muted-foreground leading-relaxed italic">
-                            基于 Trigger Keywords 和元数据进行正则扫描，<span className="text-amber-500/80 font-medium">零 Token 消耗</span>。
+                            本地匹配人物、地点和事件主题，<span className="text-amber-500/80 font-medium">检索不调用 API</span>。
                         </p>
                         {config.useKeywordRecall && (
                             <div className="mt-3 pt-3 border-t border-primary/10 grid grid-cols-2 gap-4">
@@ -154,13 +156,13 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                             </div>
                             <Switch
                                 checked={config.useRerank}
-                                disabled={!config.useEmbedding} // 依赖 Embedding
+                                disabled={!canRerank}
                                 onChange={(val) => updateConfig({ useRerank: val })}
                             />
                         </div>
                         <p className="text-xs text-muted-foreground leading-relaxed">
-                            对初筛结果进行二次精排。产生 Token 消耗。
-                            {!config.useEmbedding && <span className="text-yellow-500 mt-1 text-[10px] flex items-center gap-1"><AlertTriangle size={10} /> 需要先启用向量检索</span>}
+                            可选的相关性修正；关闭时仍使用完整的本地排序。调用重排 API。
+                            {!canRerank && <span className="text-yellow-500 mt-1 text-[10px] flex items-center gap-1"><AlertTriangle size={10} /> 请启用向量或关键词事件检索；Agentic 使用模型裁决</span>}
                         </p>
                     </div>
                 </div>
@@ -171,7 +173,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                 <p className="text-[10px] text-amber-500/90 leading-relaxed flex items-start gap-1.5">
                     <Sparkles size={12} className="shrink-0 mt-0.5" />
                     <span>
-                        💡 <strong>提示：</strong>目前实体（NPC/地点）召回仅支持基于触发词 (Trigger Keywords) 的关键词扫描和关系链关联。这是为了保证在极低消耗下提供最高的一致性与响应准确度。
+                        💡 <strong>提示：</strong>实体按名称和别名匹配，可补充一层关系背景。直接命中优先于关联实体；关闭向量和重排也能使用。
                     </span>
                 </p>
             </div>
@@ -208,7 +210,91 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                 />
             </div>
 
+            <div className="space-y-4 pt-4 border-t border-border/30">
+                <h3 className="text-sm font-medium">关键词候选与关系联想</h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <NumberField label="关键词事件候选" description="本地排序后保留的事件 TopK" min={0} max={200}
+                        value={config.keywordTopK?.events ?? 50}
+                        onChange={val => updateConfig({ keywordTopK: { entities: config.keywordTopK?.entities ?? 30, events: val } })} />
+                    <NumberField label="实体候选" description="直接命中与关联实体的共同上限" min={0} max={100}
+                        value={config.keywordTopK?.entities ?? 30}
+                        onChange={val => updateConfig({ keywordTopK: { events: config.keywordTopK?.events ?? 50, entities: val } })} />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm">补充一层关联实体</span>
+                    <Switch checked={config.relationRecall?.enabled ?? true}
+                        onChange={enabled => updateConfig({ relationRecall: { ...config.relationRecall, enabled } })} />
+                </div>
+                {config.relationRecall?.enabled !== false && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <NumberField label="每个实体的关联上限" description="优先选择与本轮关系需求有关的目标" min={0} max={10}
+                            value={config.relationRecall?.perEntityLimit ?? 2}
+                            onChange={perEntityLimit => updateConfig({ relationRecall: { ...config.relationRecall, perEntityLimit } })} />
+                        <NumberField label="关联实体总上限" description="所有可靠命中共同补充的实体数量" min={0} max={30}
+                            value={config.relationRecall?.totalLimit ?? 5}
+                            onChange={totalLimit => updateConfig({ relationRecall: { ...config.relationRecall, totalLimit } })} />
+                    </div>
+                )}
+            </div>
+
+            <div className="space-y-4 pt-4 border-t border-border/30">
+                <h3 className="text-sm font-medium">最终召回预算</h3>
+                <p className="text-xs text-muted-foreground">控制额外召回的详情。常驻、锁定记录及有效 Agentic 事件优先保留；数量和 Token 填 0 表示不限制。</p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <NumberField label="最终事件上限" description="关键词与向量合并后的额外事件数量" min={0} max={100}
+                        value={config.selection?.eventLimit ?? 12}
+                        onChange={eventLimit => updateConfig({ selection: { ...config.selection, eventLimit } })} />
+                    <NumberField label="最终实体上限" description="额外展示详细设定的实体数量" min={0} max={100}
+                        value={config.selection?.entityLimit ?? 8}
+                        onChange={entityLimit => updateConfig({ selection: { ...config.selection, entityLimit } })} />
+                    <NumberField label="召回 Token 预算" description="事件和实体详情共用；无宿主计数时为估算" min={0} max={64000} step={500}
+                        value={config.selection?.maxTokens ?? 4000}
+                        onChange={maxTokens => updateConfig({ selection: { ...config.selection, maxTokens } })} />
+                    <NumberField label="最终相关性阈值" description="过滤弱相关候选；Agentic 事件沿用模型选择" min={0} max={1} step={0.05}
+                        value={config.selection?.minScore ?? 0.3}
+                        onChange={minScore => updateConfig({ selection: { ...config.selection, minScore } })} />
+                    {config.useRerank && (
+                        <NumberField label="重排辅助权重" description="最多 0.3；填 0 保持本地排序" min={0} max={0.3} step={0.05}
+                            value={config.rerankWeight ?? 0.15}
+                            onChange={rerankWeight => updateConfig({ rerankWeight })} />
+                    )}
+                </div>
+            </div>
+
             {/* 类脑召回系统 (V0.9.5 实验性) */}
+            <div className="space-y-4 pt-4 border-t border-border/30">
+                <div className="flex items-center justify-between gap-3">
+                    <h3 className="text-sm font-medium">剧情时间与事项状态</h3>
+                    <Switch checked={config.storyContext?.enabled ?? true}
+                        onChange={enabled => updateConfig({ storyContext: { ...config.storyContext, enabled } })} />
+                </div>
+                <p className="text-xs text-muted-foreground">依据实际消息维护时间、场景和约定状态；未来计划不推进日期，编辑或换回复后重新校验。无需额外模型 API。</p>
+                <NumberField label="状态事项展示上限" description="注入相关事项和消息依据的最大数量" min={0} max={30}
+                    value={config.storyContext?.maxItems ?? 8}
+                    onChange={maxItems => updateConfig({ storyContext: { ...config.storyContext, maxItems } })} />
+                <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm">Agentic 完整目录模式</span>
+                    <Switch checked={config.agenticIndex?.mode === 'full'}
+                        onChange={full => updateConfig({ agenticIndex: { ...config.agenticIndex, mode: full ? 'full' : 'adaptive' } })} />
+                </div>
+                <p className="text-xs text-muted-foreground">默认提供相关、近期和较早记录的有界目录；支持补查的模板可明确请求补查一次。旧模板自动保留完整目录。</p>
+                {config.agenticIndex?.mode !== 'full' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <NumberField label="Agentic 目录记录上限" description="目录候选数量；0 表示不限制数量" min={0} max={2000}
+                            value={config.agenticIndex?.maxRecords ?? 200}
+                            onChange={maxRecords => updateConfig({ agenticIndex: { ...config.agenticIndex, maxRecords } })} />
+                        <NumberField label="Agentic 目录 Token 预算" description="仅控制目录；0 表示不限制，非原生计数时为估算" min={0} max={64000} step={500}
+                            value={config.agenticIndex?.maxTokens ?? 6000}
+                            onChange={maxTokens => updateConfig({ agenticIndex: { ...config.agenticIndex, maxTokens } })} />
+                        <div className="flex items-center justify-between gap-3">
+                            <span className="text-xs">允许一次显式补查</span>
+                            <Switch checked={config.agenticIndex?.allowLookup ?? true}
+                                onChange={allowLookup => updateConfig({ agenticIndex: { ...config.agenticIndex, allowLookup } })} />
+                        </div>
+                    </div>
+                )}
+            </div>
+
             <div
                 className={`space-y-4 pt-4 border-t border-border/30 relative transition-all duration-300 ${config.brainRecall?.enabled
                     ? 'pl-4 border-l-2 border-l-primary'

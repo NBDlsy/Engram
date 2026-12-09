@@ -9,7 +9,7 @@
 
 import type { VectorConfig } from '@/config/types/rag';
 import { LogModule, Logger } from '@/core/logger';
-import { getDbForChat, tryGetDbForChat } from '@/data/db';
+import { getDbForChat, tryGetDbForChat, type ChatDatabase } from '@/data/db';
 import type { EventNode } from '@/data/types/graph';
 import { EmbeddingClient } from '@/integrations/embedding/EmbeddingClient';
 import { getCurrentChatId } from '@/integrations/tavern';
@@ -52,6 +52,7 @@ export class EmbeddingService {
     private config: VectorConfig | null = null;
     private concurrency: number = DEFAULT_CONCURRENCY;
     private stopSignal: boolean = false;
+    private stopEpoch = 0;
 
     /**
      * 设置向量配置
@@ -73,6 +74,7 @@ export class EmbeddingService {
      */
     public stop() {
         this.stopSignal = true;
+        this.stopEpoch++;
     }
 
     /**
@@ -111,13 +113,15 @@ export class EmbeddingService {
         }
 
         this.stopSignal = false;
+        const epoch = this.stopEpoch;
+        const isStopped = () => this.stopSignal || epoch !== this.stopEpoch;
         const results: EmbedResult[] = new Array(requests.length);
         let completed = 0;
         let errors = 0;
 
         // 并发处理
         const worker = async (index: number) => {
-            if (index >= requests.length || this.stopSignal) {return;}
+            if (index >= requests.length || isStopped()) {return;}
 
             const req = requests[index];
             try {
@@ -135,7 +139,7 @@ export class EmbeddingService {
 
         // 分批并发
         for (let i = 0; i < requests.length; i += this.concurrency) {
-            if (this.stopSignal) {break;}
+            if (isStopped()) {break;}
             const batch = Array.from(
                 { length: Math.min(this.concurrency, requests.length - i) },
                 (_, j) => worker(i + j)
@@ -151,6 +155,36 @@ export class EmbeddingService {
      */
     private async callEmbeddingAPI(text: string): Promise<number[]> {
         return EmbeddingClient.callAPI(text, this.config!);
+    }
+
+    private assertChat(chatId: string): void {
+        if (getCurrentChatId() !== chatId) {throw new Error('UserCancelled');}
+    }
+
+    /** 与文本校验放在同一事务，晚到的旧摘要向量不能覆盖用户的新修改。 */
+    private async saveEmbeddingResults(db: ChatDatabase, chatId: string, events: EventNode[], results: EmbedResult[], allowDetached = false): Promise<{ success: number; failed: number }> {
+        const assertOwner = () => {
+            if (allowDetached) {
+                if (tryGetDbForChat(chatId) !== db) {throw new Error('UserCancelled');}
+            } else {this.assertChat(chatId);}
+        };
+        const resultById = new Map(results.filter(Boolean).map(result => [result.id, result]));
+        let success = 0, failed = 0;
+        for (const event of events) {
+            assertOwner();
+            const result = resultById.get(event.id);
+            if (!result || result.error || !Array.isArray(result.embedding) || !result.embedding.length || !result.embedding.every(Number.isFinite)) {failed++; continue;}
+            const saved = await db.transaction('rw', db.events, async () => {
+                assertOwner();
+                const current = await db.events.get(event.id);
+                if (!current || current.summary !== event.summary) {return false;}
+                await db.events.update(event.id, { embedding: result.embedding, is_embedded: true });
+                assertOwner();
+                return true;
+            });
+            if (saved) {success++;} else {failed++;}
+        }
+        return { success, failed };
     }
 
     // ==================== EventNode 批量嵌入 ====================
@@ -173,7 +207,7 @@ export class EmbeddingService {
 
         // 获取未嵌入的事件 (V1.2.2: 仅处理 Level 0 事件，大纲节点不进行向量化)
         let events = await db.events
-            .filter(e => e.level === 0 && !e.is_embedded && !e.embedding)
+            .filter(e => e.level === 0 && (!e.embedding || e.embedding.length === 0))
             .toArray();
 
         // 应用范围过滤
@@ -199,24 +233,11 @@ export class EmbeddingService {
         }));
 
         // 批量嵌入
+        this.assertChat(chatId);
         const results = await this.embedBatch(requests, onProgress);
 
         // 更新数据库
-        let success = 0;
-        let failed = 0;
-
-        for (const result of results) {
-            if (!result || result.error || result.embedding.length === 0) {
-                failed++;
-                continue;
-            }
-
-            await db.events.update(result.id, {
-                embedding: result.embedding,
-                is_embedded: true,
-            });
-            success++;
-        }
+        const { success, failed } = await this.saveEmbeddingResults(db, chatId, events, results);
 
         Logger.info(LogModule.RAG_EMBED, `嵌入完成: ${success} 成功, ${failed} 失败`);
         return { failed, success };
@@ -227,14 +248,16 @@ export class EmbeddingService {
      */
     public async embedEvents(
         events: EventNode[],
-        onProgress?: EmbedProgressCallback
+        onProgress?: EmbedProgressCallback,
+        expectedChatId?: string
     ): Promise<{ success: number; failed: number }> {
         if (events.length === 0) {
             return { failed: 0, success: 0 };
         }
 
-        const chatId = getCurrentChatId();
+        const chatId = expectedChatId ?? getCurrentChatId();
         if (!chatId) {throw new Error('No current chat');}
+        this.assertChat(chatId);
         const db = getDbForChat(chatId);
 
         // 构建请求
@@ -247,41 +270,20 @@ export class EmbeddingService {
         const results = await this.embedBatch(requests, onProgress);
 
         // 更新数据库
-        let success = 0;
-        let failed = 0;
-
-        for (const result of results) {
-            if (!result || result.error || result.embedding.length === 0) {
-                failed++;
-                continue;
-            }
-
-            await db.events.update(result.id, {
-                embedding: result.embedding,
-                is_embedded: true,
-            });
-            success++;
-        }
-
-        return { failed, success };
+        return this.saveEmbeddingResults(db, chatId, events, results);
     }
 
     /**
      * 为指定的 EventNode 生成嵌入
      */
     public async embedEvent(event: EventNode): Promise<number[]> {
+        const chatId = getCurrentChatId();
+        const db = chatId ? tryGetDbForChat(chatId) : null;
         const embedding = await this.embed(event.summary);
 
-        // 更新数据库
-        const chatId = getCurrentChatId();
-        if (chatId) {
-            const db = tryGetDbForChat(chatId);
-            if (db) {
-                await db.events.update(event.id, {
-                    embedding,
-                    is_embedded: true,
-                });
-            }
+        // 单条导入兼容写回请求开始时的原库；已删除或重建的库不能被旧请求恢复。
+        if (chatId && db) {
+            await this.saveEmbeddingResults(db, chatId, [event], [{ id: event.id, embedding }], true);
         }
 
         return embedding;
@@ -322,16 +324,9 @@ export class EmbeddingService {
 
         Logger.info(LogModule.RAG_EMBED, `重新嵌入 ${events.length} 个事件`);
 
-        // 清空选定范围内现有嵌入标记
-        for (const event of events) {
-            await db.events.update(event.id, {
-                embedding: undefined,
-                is_embedded: false,
-            });
-        }
-
-        // 重新嵌入
-        return this.embedEvents(events, onProgress);
+        // 成功后再替换旧向量，失败或切换聊天时保留已有数据。
+        this.assertChat(chatId);
+        return this.embedEvents(events, onProgress, chatId);
     }
 
     // ==================== 工具方法 ====================

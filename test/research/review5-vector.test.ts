@@ -20,15 +20,18 @@ vi.mock('@/data/db', () => ({
         events: {
             toCollection: () => ({
                 each: (cb: any) => {
-                    const data = [{ id: 'ev1', embedding: [1, 2, 3], summary: 'test' }];
+                    const data = [
+                        { id: 'ev1', embedding: [1, 2, 3], summary: 'test' }
+                    ];
                     data.forEach(cb);
                     return Promise.resolve();
                 }
             }),
             filter: () => ({
-                toArray: () => Promise.resolve([
-                    { id: 'ev1', embedding: [1, 2, 3], summary: 'test' }
-                ])
+                toArray: () =>
+                    Promise.resolve([
+                        { id: 'ev1', embedding: [1, 2, 3], summary: 'test' }
+                    ])
             })
         }
     })
@@ -42,28 +45,28 @@ vi.mock('@/integrations/tavern', () => ({
 vi.mock('@/config/settings', () => ({
     SettingsManager: {
         get: (key: string) => {
-            if (key === 'apiSettings') return {
-                vectorConfig: { model: 'test' }
-            };
+            if (key === 'apiSettings')
+                return {
+                    vectorConfig: { model: 'test' }
+                };
             return {};
         }
     }
 }));
 
 describe('VectorRetrieveStep: Truncation logic', () => {
-
     beforeEach(() => {
         vi.clearAllMocks();
     });
 
-    it('should truncate fallback query from chat history to 300 chars', async () => {
+    it('should preserve the complete current query even when it exceeds the old 300-char limit', async () => {
         const step = new VectorRetrieveStep();
         const longText = 'A'.repeat(500);
         const context: any = {
             input: { query: longText },
             data: {
-                recallConfig: { 
-                    enabled: true, 
+                recallConfig: {
+                    enabled: true,
                     embedding: { topK: 5 } // 关键配置
                 }
             },
@@ -71,21 +74,20 @@ describe('VectorRetrieveStep: Truncation logic', () => {
         };
 
         await step.execute(context);
-        
+
         expect(embedMock).toHaveBeenCalled();
         const calledArg = embedMock.mock.calls[0][0];
-        expect(calledArg.length).toBe(303);
-        expect(calledArg.endsWith('...')).toBe(true);
+        expect(calledArg).toBe(longText);
     });
 
-    it('should truncate extracted unified query to 500 chars', async () => {
+    it('should budget enhanced query separately and retain the original current query', async () => {
         const step = new VectorRetrieveStep();
         const longText = 'B'.repeat(1000);
         const context: any = {
             input: { query: 'irrelevant', unifiedQueries: [longText] },
             data: {
-                recallConfig: { 
-                    enabled: true, 
+                recallConfig: {
+                    enabled: true,
                     embedding: { topK: 5 }
                 }
             },
@@ -93,10 +95,12 @@ describe('VectorRetrieveStep: Truncation logic', () => {
         };
 
         await step.execute(context);
-        
+
         expect(embedMock).toHaveBeenCalled();
         const calledArg = embedMock.mock.calls[0][0];
-        expect(calledArg.length).toBe(503);
+        expect(calledArg).toContain('irrelevant');
+        expect(calledArg).toContain('B'.repeat(500));
+        expect(calledArg).not.toContain('B'.repeat(501));
         expect(calledArg.endsWith('...')).toBe(true);
     });
 });

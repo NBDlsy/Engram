@@ -42,6 +42,9 @@ vi.mock('@/data/db', () => {
 
     return {
         tryGetDbForChat: () => ({
+            name: 'Engram_test-chat-id',
+            meta: { get: vi.fn(async () => ({ value: 'workflow-revision' })) },
+            transaction: vi.fn(async (...args: any[]) => args.at(-1)()),
             events: createMockTable(mockEvents),
             entities: createMockTable([])
         })
@@ -63,10 +66,11 @@ vi.mock('@/modules/rag/embedding/EmbeddingService', () => ({
 vi.mock('@/modules/rag/retrieval/Reranker', () => ({
     rerankService: {
         rerank: vi.fn().mockResolvedValue([
-            { id: 'evt_1', score: 0.95 },
-            { id: 'evt_2', score: 0.85 }
+            { index: 0, relevance_score: 0.95 },
+            { index: 1, relevance_score: 0.85 }
         ]),
         isEnabled: vi.fn().mockReturnValue(true),
+        getHybridAlpha: vi.fn().mockReturnValue(0.5),
         isReady: vi.fn().mockResolvedValue(true)
     }
 }));
@@ -127,12 +131,13 @@ describe('RetrievalWorkflow Data Flow Integration POC', () => {
         });
 
         // Verify Data Pipeline
-        expect(context.metadata.stepsExecuted.length).toBe(5);
+        expect(context.metadata.stepsExecuted.length).toBe(6);
         expect(context.metadata.stepsExecuted).toEqual([
             'KeywordRetrieveStep',
             'VectorRetrieveStep',
             'RerankMergeStep',
             'BrainRecallStep',
+            'SelectRecallStep',
             'RecordRecallLogStep'
         ]);
 

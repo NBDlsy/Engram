@@ -7,6 +7,7 @@ import { SettingsManager } from '@/config/settings';
 // Mock tavern
 vi.mock('@/integrations/tavern', () => ({
     getCurrentChatId: vi.fn(() => 'test_keyword_chat'),
+    getSTContext: vi.fn(() => ({ chatId: 'test_keyword_chat', characters: [] })),
 }));
 
 describe('KeywordRetrieveStep Integration', () => {

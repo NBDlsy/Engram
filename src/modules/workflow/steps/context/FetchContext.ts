@@ -3,6 +3,11 @@ import { MacroService, getCurrentCharacter, getCurrentChat } from '@/integration
 import { WorldInfoService } from '@/integrations/tavern/worldbook';
 import type { JobContext } from '../../core/JobContext';
 import type { IStep } from '../../core/Step';
+import { storyContextService } from '@/modules/memory/StoryContextService';
+import { buildAgenticDirectory } from '@/modules/rag/retrieval/AgenticDirectory';
+import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
+import { tryGetDbForChat } from '@/data/db';
+import { SettingsManager } from '@/config/settings';
 
 export class FetchContext implements IStep {
     name = 'FetchContext';
@@ -18,7 +23,6 @@ export class FetchContext implements IStep {
             context.input.charPersona = charAny.personality || charAny.description || '';
 
         }
-        // @ts-expect-error
         const stContext = window.SillyTavern?.getContext?.();
         if (stContext) {
             context.input.userName = stContext.name1 || 'User';
@@ -53,6 +57,25 @@ export class FetchContext implements IStep {
         // 关键修复：确保 context.input.chatHistory 始终有值（即使为空字符串），
         // 这样 BuildPrompt 步骤就能正确通过 split/join 逻辑替换掉 {{chatHistory}} 占位符。
         context.input.chatHistory = history || '';
+        if (!isImport) {
+            const story = await storyContextService.refresh({ chatId: context.chatId || undefined,
+                throughFloor: range?.[1], persist: false, query: context.input.text });
+            context.input.engramCurrentContext = story.text;
+            context.data = context.data || {}; context.data.storyState = story.state;
+            const recallConfig = SettingsManager.get('apiSettings')?.recallConfig;
+            const db = story.state.chatId ? tryGetDbForChat(story.state.chatId) : null;
+            if (db && recallConfig?.useAgenticRAG) {
+                const template = context.config.templateId ? SettingsManager.getPromptTemplateById(context.config.templateId) : undefined;
+                const supportsLookup = template?.systemPrompt.includes('<lookup_rules>') === true;
+                const { corpus } = await recallCorpusCache.read(db);
+                const directory = await buildAgenticDirectory(corpus.events, {
+                    query: context.input.directoryQuery || context.input.text, state: story.state,
+                    config: supportsLookup ? recallConfig.agenticIndex : { ...recallConfig.agenticIndex, mode: 'full' }, cacheKey: corpus.contentSignature });
+                context.input.engramIndex = directory.text;
+                context.input.agenticDirectoryTruncated = directory.truncated;
+                context.input.engramActiveEvents = MacroService.getActiveEvents();
+            }
+        } else {context.input.engramCurrentContext = '';}
 
         if (!history && !isImport) {
             Logger.warn('FetchContext', '未获取到任何聊天记录，这可能导致提示词中出现空上下文');
@@ -180,7 +203,7 @@ export class FetchContext implements IStep {
 
         // 4. 获取 Engram Summaries
         // V1.3.2: 统一使用 MacroService 缓存，确保包含 RAG 召回内容 (由 Injector 写入)
-        const summaryContent = MacroService.getSummaries();
+        const summaryContent = MacroService.getMemorySummaries?.() ?? MacroService.getSummaries();
         context.input.engramSummaries = summaryContent;
 
         // 5. V1.0.0: 获取 Engram Entity States

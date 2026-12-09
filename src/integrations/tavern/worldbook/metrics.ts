@@ -3,13 +3,13 @@ import { getEntries } from '@/integrations/tavern/worldbook/crud';
 import type { WorldInfoEntry, WorldInfoTokenStats } from './types';
 
 const MODULE = 'Worldbook';
+const estimateTokens = (text: string) => Math.ceil(text.length / 4);
 
 /**
  * 获取 SillyTavern 的 tokenizers 模块
  */
 async function getTokenCountAsync(text: string): Promise<number> {
     try {
-        // @ts-expect-error - SillyTavern 全局对象
         const {SillyTavern} = window;
         if (SillyTavern?.getContext) {
             const context = SillyTavern.getContext() as any;
@@ -19,10 +19,10 @@ async function getTokenCountAsync(text: string): Promise<number> {
         }
 
         // Fallback: 字符估算 (约 4 字符 = 1 token)
-        return Math.ceil(text.length / 4);
+        return estimateTokens(text);
     } catch {
         Logger.warn(MODULE, '无法使用酒馆 Token 计数，使用估算');
-        return Math.ceil(text.length / 4);
+        return estimateTokens(text);
     }
 }
 
@@ -30,6 +30,7 @@ async function getTokenCountAsync(text: string): Promise<number> {
  * WorldbookMetricsService - 负责 Token 计数相关逻辑
  */
 export class WorldbookMetricsService {
+    static estimateTokens(text: string): number {return estimateTokens(text);}
     /**
      * 计算文本的 Token 数量
      * @param text 文本内容
@@ -74,7 +75,6 @@ export class WorldbookMetricsService {
      */
     static async isNativeTokenCountAvailable(): Promise<boolean> {
         try {
-            // @ts-expect-error
             const {SillyTavern} = window;
             if (SillyTavern?.getContext) {
                 const context = SillyTavern.getContext();

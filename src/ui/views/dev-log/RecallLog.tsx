@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import type { RecallLogEntry, RecallResultItem } from './types';
+import { formatStoryClock } from '@/modules/memory/StoryContext';
 
 // 响应式断点
 const DESKTOP_BREAKPOINT = 768;
@@ -70,7 +71,7 @@ const LogListItem: React.FC<LogListItemProps> = ({ entry, isSelected, onSelect }
                         ? 'bg-purple-500/20 text-purple-400'
                         : 'bg-blue-500/20 text-blue-400'
                     }`}>
-                    {entry.mode === 'agentic' ? 'Agentic' : entry.mode === 'hybrid' ? '混合' : '向量'}
+                    {entry.mode === 'agentic' ? 'Agentic' : entry.mode === 'keyword' ? '关键词' : entry.mode === 'hybrid' ? '混合' : '向量'}
                 </span>
                 <span className="text-[10px] text-muted-foreground">
                     {entry.stats.rerankCount}/{entry.stats.topKCount} 条
@@ -288,7 +289,7 @@ const DetailPanel: React.FC<DetailPanelProps> = ({ entry, isFullScreen, onClose 
                             ? 'bg-purple-500/20 text-purple-400'
                             : 'bg-blue-500/20 text-blue-400')
                         }`}>
-                        {entry.mode === 'agentic' ? 'Agentic 召回' : (entry.mode === 'hybrid' ? '混合召回' : '向量召回')}
+                        {entry.mode === 'agentic' ? 'Agentic 召回' : entry.mode === 'keyword' ? '关键词召回' : (entry.mode === 'hybrid' ? '混合召回' : '向量召回')}
                     </span>
                     <span className="text-xs text-muted-foreground">{formatTime(entry.timestamp)}</span>
                 </div>
@@ -311,6 +312,59 @@ const DetailPanel: React.FC<DetailPanelProps> = ({ entry, isFullScreen, onClose 
                         {formatDuration(entry.stats.latencyMs)}
                     </span>
                 </div>
+                {entry.selectionStats && (
+                    <div className="mt-2 text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
+                        <span>最终事件: {entry.selectionStats.selectedEvents}/{entry.selectionStats.candidateEvents}</span>
+                        <span>最终实体: {entry.selectionStats.selectedEntities}/{entry.selectionStats.candidateEntities}</span>
+                        <span>召回 Token: ~{entry.selectionStats.tokens}/{entry.selectionStats.maxTokens || '不限'}</span>
+                        {entry.selectionStats.protectedCount > 0 && <span>优先保留: {entry.selectionStats.protectedCount}</span>}
+                    </div>
+                )}
+                {entry.storyState && (
+                    <details className="mt-3 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">剧情状态：{formatStoryClock(entry.storyState.clock)}；截至第 {entry.storyState.throughFloor} 楼</summary>
+                        <div className="mt-2 max-h-48 overflow-auto space-y-2 break-words">
+                            <div>最近明确地点：{entry.storyState.scene.location || '未知'}；人物：{entry.storyState.scene.actors.join('、') || '未知'}</div>
+                            <div>索引：{entry.corpusCacheHit ? '复用缓存' : '重新读取'}；来源已变化的事件：{entry.storyState.staleEventIds?.length || 0}</div>
+                            {entry.storyReplay && <div>状态计算：{{ cached: '复用缓存', incremental: '增量回放', full: '完整回放' }[entry.storyReplay.mode]}；从第 {entry.storyReplay.resumedFromFloor} 楼之后处理 {entry.storyReplay.replayedMessages} 条消息</div>}
+                            {entry.storyState.obligations.map(item => (
+                                <div key={item.id}>{item.subject}：{{ pending: '待完成', fulfilled: '已完成', cancelled: '已取消', uncertain: '待确认' }[item.status]}
+                                    {item.due && `；计划时间 ${item.due}`}；{item.updated.kind === 'memory' ? '历史档案' : `第 ${item.updated.floor} 楼`}：{item.updated.text}</div>
+                            ))}
+                            {entry.storyState.transitions.map((item, index) => <div key={index}>第 {item.evidence.floor} 楼：{item.detail}</div>)}
+                        </div>
+                    </details>
+                )}
+
+                {entry.keywordIndexStats && <div className="mt-2 text-xs text-muted-foreground break-words">
+                    关键词检索：{entry.keywordIndexStats.mode === 'index' ? '倒排筛选' : '完整扫描'}；评分候选 {entry.keywordIndexStats.candidateEvents}/{entry.keywordIndexStats.totalEvents}，保留扫描记录 {entry.keywordIndexStats.fallbackEvents}；
+                    本次快照读取：{{ cached: '复用缓存', incremental: '增量更新', full: '完整读取' }[entry.keywordIndexStats.update.mode]}（事件 {entry.keywordIndexStats.update.changedEvents}、实体 {entry.keywordIndexStats.update.changedEntities}）
+                </div>}
+                {entry.relationTraces && entry.relationTraces.length > 0 && (
+                    <details className="mt-3 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">关联路径（{entry.relationTraces.length}）</summary>
+                        <div className="mt-2 max-h-40 overflow-auto space-y-2">
+                            {entry.relationTraces.map((trace, index) => (
+                                <div key={index} className="break-words">
+                                    <span className={trace.status === 'expanded' ? 'text-primary' : ''}>
+                                        {trace.seedName} → {trace.type || '关联'} → {trace.targetName}
+                                    </span>
+                                    <div>{trace.status === 'expanded' ? '保留' : '跳过'}：{trace.reason}</div>
+                                </div>
+                            ))}
+                        </div>
+                    </details>
+                )}
+                {entry.filteredRecalls && entry.filteredRecalls.length > 0 && (
+                    <details className="mt-3 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">未入选原因（展示 {entry.filteredRecalls.length} 条）</summary>
+                        <div className="mt-2 max-h-40 overflow-auto space-y-2">
+                            {entry.filteredRecalls.map((item, index) => (
+                                <div key={index} className="break-words">{item.category === 'event' ? '事件' : '实体'}「{item.label}」：{item.reason}</div>
+                            ))}
+                        </div>
+                    </details>
+                )}
 
                 {/* V1.3.1: 类脑召回详情 */}
                 {entry.brainStats && (
@@ -379,6 +433,7 @@ const DetailPanel: React.FC<DetailPanelProps> = ({ entry, isFullScreen, onClose 
                                     </div>
                                     <div className="hidden group-hover:block absolute z-50 bottom-full left-0 mb-2 w-48 bg-popover border border-border rounded-lg shadow-xl p-2 text-[10px] text-foreground/80 leading-relaxed pointer-events-none">
                                         <div className="font-bold mb-1">{ent.name} ({ent.type || '未知'})</div>
+                                        {ent._recallReason && <div className="mb-1 text-primary">{ent._recallReason}</div>}
                                         <div className="line-clamp-4">{ent.description || '无描述'}</div>
                                     </div>
                                 </div>

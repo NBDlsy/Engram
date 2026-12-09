@@ -1,14 +1,30 @@
 import { generateShortUUID } from '@/core/utils';
+import { chatManager } from '@/data/ChatManager';
+import { exportChatData, getDbForChat } from '@/data/db';
+import { getEventContentKey, getEventSource } from '@/data/EventIdentity';
 import type { EventNode } from '@/data/types/graph';
-import { WorldInfoService } from '@/integrations/tavern';
+import { getCurrentChatId, WorldInfoService } from '@/integrations/tavern';
 import type { StateCreator } from 'zustand';
 import { getCurrentDb, tryGetCurrentDb } from './coreSlice';
+import { SettingsManager } from '@/config/settings';
+import { buildAgenticDirectory, type AgenticDirectoryOptions } from '@/modules/rag/retrieval/AgenticDirectory';
+import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
+
+export interface SaveEventsOptions {
+    chatId?: string;
+    lastSummarizedFloor?: number;
+    /** 可选的提交校验；抛错时撤销整个批次及进度。 */
+    assertActive?: () => void;
+    source?: EventNode['source'];
+    /** 提交完成后返回实际新增数，避免重复提取虚增统计。 */
+    onCommitted?: (insertedCount: number) => void;
+}
 
 export interface EventState {
     saveEvent: (event: Omit<EventNode, 'id' | 'timestamp'> & { timestamp?: number }) => Promise<EventNode>;
-    saveEvents: (events: (Omit<EventNode, 'id' | 'timestamp'> & { timestamp?: number })[]) => Promise<EventNode[]>;
-    importDatabase: (sourceDbName: string) => Promise<{ events: number, entities: number }>;
-    getEventSummaries: (recalledIds?: string[]) => Promise<string>;
+    saveEvents: (events: (Omit<EventNode, 'id' | 'timestamp'> & { timestamp?: number })[], options?: SaveEventsOptions) => Promise<EventNode[]>;
+    importDatabase: (sourceDbName: string) => Promise<{ events: number, entities: number; skippedEvents?: number; skippedEntities?: number }>;
+    getEventSummaries: (recalledIds?: string[], excludedIds?: string[]) => Promise<string>;
     countEventTokens: () => Promise<{ totalTokens: number; eventCount: number; activeEventCount: number }>;
 
     getEventsToMerge: (keepRecentCount?: number) => Promise<EventNode[]>;
@@ -21,9 +37,9 @@ export interface EventState {
     toggleEventLock: (eventId: string) => Promise<boolean>;
     getArchivedEventSummaries: () => Promise<string>;
     /** Agentic RAG: 构建双层 XML 目录索引 (极简 structured_kv，不含 summary) */
-    getAgenticIndex: () => Promise<string>;
+    getAgenticIndex: (options?: AgenticDirectoryOptions) => Promise<string>;
     /** Agentic RAG: 仅返回纯蓝灯事件的完整 summary */
-    getPureActiveEvents: () => Promise<string>;
+    getPureActiveEvents: (excludedIds?: string[]) => Promise<string>;
 }
 
 export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get) => ({
@@ -48,26 +64,85 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
         return event;
     },
 
-    saveEvents: async (eventsData) => {
-        const db = getCurrentDb();
-        if (!db) {throw new Error('[MemoryStore] No current chat');}
+    saveEvents: async (eventsData, options = {}) => {
+        const chatId = options.chatId ?? getCurrentChatId();
+        if (!chatId) {throw new Error('[MemoryStore] No current chat');}
+        const db = getDbForChat(chatId);
         if (eventsData.length === 0) {return [];}
 
         const events: EventNode[] = eventsData.map(data => ({
             ...data,
+            ...(options.source ? { source: options.source } : {}),
             id: generateShortUUID('evt_'),
             is_archived: data.is_archived ?? false,
             is_embedded: data.is_embedded ?? false,
             timestamp: data.timestamp ?? Date.now(),
         }));
 
-        await db.events.bulkAdd(events);
+        let savedEvents: EventNode[] = [];
+        let insertedEvents: EventNode[] = [];
+        let committedFloor: number | undefined;
 
-        set((state: any) => ({
-            recentEvents: [...state.recentEvents, ...events].slice(-10)
-        }));
+        // 总结事件与对应楼层必须同时提交，失败或取消时一起回滚。
+        const tables = options.lastSummarizedFloor !== undefined ? [db.events, db.meta] : [db.events];
+        await db.transaction('rw', tables, async () => {
+            options.assertActive?.();
+            const existingEvents = await db.events.toArray();
+            const sourceEvents = options.source ? existingEvents.filter(event =>
+                event.source?.kind === options.source!.kind &&
+                event.source?.fingerprint === options.source!.fingerprint &&
+                event.level === events[0].level &&
+                event.source_range?.start_index === events[0].source_range?.start_index &&
+                event.source_range?.end_index === events[0].source_range?.end_index,
+            ) : [];
+            if (sourceEvents.length > 0) {
+                // 输入相同但模型换了一种说法时，也不能再追加整组事件。
+                savedEvents = sourceEvents;
+            } else {
+                const byContent = new Map<string, EventNode>();
+                for (const event of existingEvents) {
+                    const key = getEventContentKey(event);
+                    if (key && !byContent.has(key)) {byContent.set(key, event);}
+                }
+                const seenIds = new Set<string>();
+                for (const event of events) {
+                    const key = getEventContentKey(event);
+                    const existing = key ? byContent.get(key) : undefined;
+                    let saved = existing ?? event;
+                    // 老记录精确匹配后补记来源，后续同一输入无需再次调用模型。
+                    if (existing && options.source && !existing.source) {
+                        saved = { ...existing, source: options.source };
+                        await db.events.update(existing.id, { source: options.source });
+                        if (key) {byContent.set(key, saved);}
+                    }
+                    if (!existing) {
+                        insertedEvents.push(event);
+                        if (key) {byContent.set(key, event);}
+                    }
+                    if (!seenIds.has(saved.id)) {
+                        savedEvents.push(saved);
+                        seenIds.add(saved.id);
+                    }
+                }
+                if (insertedEvents.length > 0) {await db.events.bulkAdd(insertedEvents);}
+            }
+            if (options.lastSummarizedFloor !== undefined) {
+                const state = await chatManager.getState(chatId);
+                committedFloor = Math.max(state.last_summarized_floor, options.lastSummarizedFloor);
+                await chatManager.updateState({ last_summarized_floor: committedFloor }, chatId);
+            }
+            options.assertActive?.();
+        });
 
-        return events;
+        if (getCurrentChatId() === chatId) {
+            set((state: any) => ({
+                recentEvents: [...state.recentEvents, ...insertedEvents].slice(-10),
+                ...(committedFloor !== undefined ? { lastSummarizedFloor: committedFloor } : {}),
+            }));
+        }
+
+        options.onCommitted?.(insertedEvents.length);
+        return savedEvents;
     },
 
     importDatabase: async (sourceDbName: string) => {
@@ -75,12 +150,7 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
         if (!destDb) {throw new Error('[MemoryStore] No current chat context to import into');}
 
         const Dexie = (await import('dexie')).default;
-        const sourceDb = new Dexie(sourceDbName);
-        sourceDb.version(3).stores({
-            entities: 'id, name, last_updated_at',
-            events: 'id, timestamp, level, is_archived, [source_range.start_index+source_range.end_index]',
-            meta: 'key'
-        });
+        const sourceDb = new Dexie(sourceDbName, { autoOpen: false });
 
         try {
             if (!(await Dexie.exists(sourceDbName))) {
@@ -88,19 +158,29 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
             }
             await sourceDb.open();
 
-            const allEvents = await sourceDb.table('events').toArray();
-            const allEntities = await sourceDb.table('entities').toArray();
-
-            if (allEvents.length > 0) {await destDb.events.bulkPut(allEvents);}
-            if (allEntities.length > 0) {await destDb.entities.bulkPut(allEntities);}
-
-            return { entities: allEntities.length, events: allEvents.length };
+            const { events: allEvents, entities: allEntities } = await exportChatData(sourceDb);
+            const merged = await destDb.transaction('rw', destDb.events, destDb.entities, async () => {
+                const [existingEvents, existingEntities] = await Promise.all([
+                    destDb.events.bulkGet(allEvents.map(event => event.id)), destDb.entities.bulkGet(allEntities.map(entity => entity.id)),
+                ]);
+                const events = allEvents.filter((_, index) => !existingEvents[index]).map(event => ({ ...event,
+                    source: { kind: 'import' as const, fingerprint: typeof event.source?.fingerprint === 'string' && event.source.fingerprint
+                        ? event.source.fingerprint : getEventSource('import', [event.source_range?.start_index || 0, event.source_range?.end_index || 0],
+                            JSON.stringify([sourceDbName, event.id, event.summary, event.structured_kv])).fingerprint } }));
+                const entities = allEntities.filter((_, index) => !existingEntities[index]);
+                if (events.length) {await destDb.events.bulkAdd(events);}
+                if (entities.length) {await destDb.entities.bulkAdd(entities);}
+                const skippedEvents = allEvents.length - events.length, skippedEntities = allEntities.length - entities.length;
+                return { events: events.length, entities: entities.length,
+                    ...(skippedEvents ? { skippedEvents } : {}), ...(skippedEntities ? { skippedEntities } : {}) };
+            });
+            return merged;
         } finally {
             if (sourceDb.isOpen()) {sourceDb.close();}
         }
     },
 
-    getEventSummaries: async (recalledIds?: string[]) => {
+    getEventSummaries: async (recalledIds?: string[], excludedIds?: string[]) => {
         const db = tryGetCurrentDb();
         if (!db) {return '';}
 
@@ -109,7 +189,9 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
             if (events.length === 0) {return '';}
 
             const recalledSet = recalledIds ? new Set(recalledIds) : null;
+            const excludedSet = new Set(excludedIds || []);
             const targetEvents = events.filter(e => {
+                if (excludedSet.has(e.id) && !e.is_locked && !recalledSet?.has(e.id)) {return false;}
                 if (e.level >= 1) {return true;}
                 if (!e.is_archived) {return true;}
                 if (e.is_archived && recalledSet?.has(e.id)) {return true;}
@@ -230,7 +312,14 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
 
         try {
             const { id: _id, timestamp: _ts, ...safeUpdates } = updates as any;
-            await db.events.update(eventId, safeUpdates);
+            await db.transaction('rw', db.events, async () => {
+                const current = await db.events.get(eventId);
+                if (!current) {return;}
+                if (safeUpdates.summary !== undefined && safeUpdates.summary !== current.summary && !Object.prototype.hasOwnProperty.call(safeUpdates, 'embedding')) {
+                    safeUpdates.embedding = undefined; safeUpdates.is_embedded = false;
+                }
+                await db.events.update(eventId, safeUpdates);
+            });
             console.log(`[MemoryStore] Updated event: ${eventId}`, safeUpdates);
         } catch (error) {
             console.error('[MemoryStore] Failed to update event:', error);
@@ -247,6 +336,11 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
             await db.transaction('rw', db.events, async () => {
                 for (const { id, updates } of updatesList) {
                     const { id: _id, timestamp: _ts, ...safeUpdates } = updates as any;
+                    const current = await db.events.get(id);
+                    if (!current) {continue;}
+                    if (safeUpdates.summary !== undefined && safeUpdates.summary !== current.summary && !Object.prototype.hasOwnProperty.call(safeUpdates, 'embedding')) {
+                        safeUpdates.embedding = undefined; safeUpdates.is_embedded = false;
+                    }
                     await db.events.update(id, safeUpdates);
                 }
             });
@@ -309,74 +403,29 @@ export const createEventSlice: StateCreator<any, [], [], EventState> = (set, get
 
     // ==================== Agentic RAG 数据源 ====================
 
-    getAgenticIndex: async () => {
+    getAgenticIndex: async (options = {}) => {
         const db = tryGetCurrentDb();
         if (!db) {return '';}
 
         try {
-            const events = await db.events.toArray();
-            if (events.length === 0) {return '';}
-
-            // 分区：蓝灯（活跃）和 绿灯（归档）
-            const activeEvents = events.filter(e => !e.is_archived && e.level === 0);
-            const archivedEvents = events.filter(e => e.is_archived);
-
-            // 按时间排序
-            activeEvents.sort((a, b) => a.timestamp - b.timestamp);
-            archivedEvents.sort((a, b) => a.timestamp - b.timestamp);
-
-            // 构建极简 XML record（仅使用 structured_kv，不含 summary 长文本）
-            const escapeXml = (s: string) => s.replaceAll(/&/g, '&amp;').replaceAll(/"/g, '&quot;').replaceAll(/</g, '&lt;').replaceAll(/>/g, '&gt;');
-
-            const buildRecord = (e: EventNode, extraAttrs?: string) => {
-                const kv = e.structured_kv;
-                const attrs = [
-                    `id="${e.id}"`,
-                    `event="${escapeXml(kv?.event || '')}"`,
-                    kv?.role?.length ? `role="${escapeXml(kv.role.join(', '))}"` : '',
-                    kv?.location?.length ? `location="${escapeXml(kv.location.join(', '))}"` : '',
-                    kv?.causality ? `causality="${escapeXml(kv.causality)}"` : '',
-                    extraAttrs || '',
-                ].filter(Boolean).join(' ');
-                return `  <record ${attrs}/>`;
-            };
-
-            const lines: string[] = ['<agentic_index>'];
-
-            // 活跃区（蓝灯）
-            if (activeEvents.length > 0) {
-                lines.push('  <active_memory>');
-                for (const e of activeEvents) {
-                    lines.push('  ' + buildRecord(e, `score_status="${e.significance_score.toFixed(2)}"`));
-                }
-                lines.push('  </active_memory>');
-            }
-
-            // 归档区（绿灯）
-            if (archivedEvents.length > 0) {
-                lines.push('  <archived_summary>');
-                for (const e of archivedEvents) {
-                    lines.push('  ' + buildRecord(e));
-                }
-                lines.push('  </archived_summary>');
-            }
-
-            lines.push('</agentic_index>');
-            return lines.join('\n');
+            const { corpus } = await recallCorpusCache.read(db);
+            const config = { ...SettingsManager.get('apiSettings')?.recallConfig?.agenticIndex, ...options.config };
+            return (await buildAgenticDirectory(corpus.events, { ...options, config, cacheKey: corpus.contentSignature })).text;
         } catch (error) {
             console.error('[MemoryStore] Failed to build agentic index:', error);
             return '';
         }
     },
 
-    getPureActiveEvents: async () => {
+    getPureActiveEvents: async (excludedIds = []) => {
         const db = tryGetCurrentDb();
         if (!db) {return '';}
 
         try {
             const events = await db.events.toArray();
             // 纯蓝灯：未归档事件（包含 Level>=1 大纲和 Level 0 详情）
-            const activeEvents = events.filter(e => !e.is_archived);
+            const excluded = new Set(excludedIds);
+            const activeEvents = events.filter(e => !e.is_archived && (e.is_locked || !excluded.has(e.id)));
 
             if (activeEvents.length === 0) {return '';}
             activeEvents.sort((a, b) => a.timestamp - b.timestamp);

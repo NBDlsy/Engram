@@ -13,6 +13,8 @@ import { scanEntities, scanEvents } from '@/modules/memory/EntityScanner';
 import { preprocessor } from '@/modules/preprocessing';
 import type { AgenticRecall } from '@/modules/preprocessing/types';
 import { retriever } from '@/modules/rag/retrieval/Retriever';
+import { rerankService } from '@/modules/rag/retrieval/Reranker';
+import { getCurrentChatId, MacroService } from '@/integrations/tavern';
 import { useMemoryStore } from '@/state/memoryStore';
 import { notificationService } from '@/ui/services/NotificationService';
 import { RecallDecisionModal } from '@/ui/views/review/RecallDecisionModal';
@@ -37,6 +39,8 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
     const [matchedEvents, setMatchedEvents] = React.useState<any[]>([]);
 
     const isAgenticMode = recallConfig.useAgenticRAG;
+    const previewCallsApi = isAgenticMode || recallConfig.useEmbedding
+        || (recallConfig.useRerank && recallConfig.rerankWeight !== 0 && rerankService.isEnabled());
 
     // --- 逻辑处理 ---
 
@@ -72,7 +76,7 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
 
         // 向用户提供明确的 Token 扣费警告
         // V1.4: 如果仅启用了关键词召回 (0 消耗)，则跳过确认
-        const isZeroCost = recallConfig.useKeywordRecall && !recallConfig.useEmbedding && !recallConfig.useAgenticRAG && !recallConfig.usePreprocessing;
+        const isZeroCost = !previewCallsApi;
 
         if (!isZeroCost) {
             const userAgreed = window.confirm('召回预览将马上调用远端模型（大语言模型或 Embedding/Rerank 模型）来生成结果，这会产生 Token 消耗，请确认是否继续？');
@@ -80,25 +84,36 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
         }
 
         setIsTesting(true);
+        const previewChatId = getCurrentChatId();
         try {
             if (isAgenticMode) {
                 // Agentic 模式：由大模型预先生成 JSON
                 const result = await preprocessor.process(testQuery);
+                if (getCurrentChatId() !== previewChatId) {return;}
                 if (!result.success) {
                     notificationService.error(result.error || 'Agentic 预处理失败', 'Agentic RAG');
                     return;
                 }
-                const recalls = result.agenticRecalls ?? [];
-                if (recalls.length === 0) {
+                const recalls = result.agenticRecalls;
+                if (!Array.isArray(recalls)) {
                     notificationService.warning('预处理完成但未产生召回决策', 'Agentic RAG');
                     return;
                 }
+                const preview = await retriever.agenticSearch(recalls, {
+                    query: testQuery, isManualTest: true, mode: 'agentic'
+                });
+                if (getCurrentChatId() !== previewChatId) {return;}
+                if (preview.agenticDecisionAccepted === false) {
+                    notificationService.warning('召回事件与当前记忆不匹配，请重新选择', 'Agentic RAG');
+                    return;
+                }
                 setCurrentRecalls(recalls);
-                setCurrentEntities([]); // Agentic 模式暂不直接显示实体（除非后续扩展预处理）
+                setCurrentEntities(preview.recalledEntities || []);
                 setIsModalOpen(true);
             } else {
                 // 普通（向量/混合）模式：先进行标准检索
-                const searchResult = await retriever.search(testQuery, undefined, { skipContext: true });
+                const searchResult = await retriever.search(testQuery, undefined, { skipContext: true, isManualTest: true });
+                if (getCurrentChatId() !== previewChatId) {return;}
                 const candidates = searchResult.candidates || [];
                 const recalledEntities = searchResult.recalledEntities || [];
 
@@ -114,7 +129,7 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                 // 把检索返回的带分数的 candidate 元素组装为相同的结构格式供 Modal 消费
                 const pseudoRecalls: AgenticRecall[] = candidates.map(c => ({
                     id: c.id,
-                    reason: c.rerankScore != null ? 'Rerank 优化命中' : '向量检索 (TopK) 命中',
+                    reason: c.reason || (c.rerankScore != null ? 'Rerank 优化命中' : c.keywordScore != null ? '关键词命中' : '向量检索 (TopK) 命中'),
                     score: c.hybridScore ?? c.rerankScore ?? c.embeddingScore ?? 0
                 }));
 
@@ -217,11 +232,11 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                     ) : (
                         <>
                             <Search size={16} className="text-primary" />
-                            Vector/Hybrid Retrieval Test
+                            召回预览测试
                         </>
                     )}
                     <span className="text-[10px] bg-primary/10 text-primary px-1.5 py-0.5 rounded ml-1 font-normal italic">
-                        注意: 产生 Token 消耗
+                        {previewCallsApi ? '将调用已启用的模型 API' : '本地检索，无 API 消耗'}
                     </span>
                 </h3>
 
@@ -231,7 +246,7 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                         onChange={(e) => setTestQuery(e.target.value)}
                         placeholder={isAgenticMode
                             ? '模拟用户输入触发 Agentic 预处理...'
-                            : '模拟 User Input 触发向量召回预览...'
+                            : '输入本轮问题，预览关键词或混合召回结果...'
                         }
                         className="flex-1 min-h-[80px] p-3 rounded-md bg-secondary/30 border border-border/50 text-sm focus:outline-none focus:border-primary/50 transition-colors resize-y"
                     />
@@ -288,13 +303,23 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                     setCurrentRecalls(newRecalls);
                     try {
                         setIsTesting(true);
+                        const recallChatId = getCurrentChatId();
                         // 确认后，通过提供明确的 ID 数组强制触发最终的内容装配与记录，绕过额外的无谓检索
                         const searchResult = await retriever.agenticSearch(newRecalls, {
+                            query: testQuery,
                             isManualTest: true,
                             mode: isAgenticMode ? 'agentic' : 'hybrid' // 显式标记为手动测试，跳过日志和 Brain 状态变更
                         });
+                        if (getCurrentChatId() !== recallChatId) {return;}
+                        if (searchResult.agenticDecisionAccepted === false) {
+                            notificationService.warning('所选事件已不可用，请重新选择', 'RAG');
+                            return;
+                        }
+                        await MacroService.refreshCacheWithNodes(searchResult.nodes, searchResult.recalledEntities || []);
+                        if (getCurrentChatId() !== recallChatId) {return;}
+                        setCurrentEntities(searchResult.recalledEntities || []);
                         notificationService.success(
-                            `预览确认完成! 强一致性注入 ${searchResult.nodes?.length ?? 0} 条事件，请查看日志`,
+                            `预览确认完成，已载入 ${searchResult.nodes.length} 条事件和 ${searchResult.recalledEntities?.length || 0} 个实体`,
                             'RAG'
                         );
                     } catch {

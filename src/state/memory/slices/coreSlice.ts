@@ -72,14 +72,14 @@ export const createCoreSlice: StateCreator<any, [], [], CoreState> = (set, get) 
     currentChatId: null,
     currentScope: null,
     deleteChatDatabase: async () => {
-        const chatId = get().currentChatId || getCurrentChatId();
+        const chatId = getCurrentChatId();
         if (!chatId) {
             throw new Error('未连接到聊天，无法删除');
         }
 
         try {
             await deleteDatabase(chatId);
-            get().reset();
+            if (getCurrentChatId() === chatId) {get().reset();}
             console.info('[MemoryStore] Database deleted successfully');
         } catch (e) {
             console.error('[MemoryStore] Failed to delete database:', e);
@@ -95,7 +95,9 @@ export const createCoreSlice: StateCreator<any, [], [], CoreState> = (set, get) 
 
         if (chatId !== get().currentChatId) {
             console.debug(`[MemoryStore] Switching to chat: ${chatId}`);
-            const state = await chatManager.getState();
+            const state = await chatManager.getState(chatId);
+            await chatManager.saveCharacterName(chatId);
+            if (getCurrentChatId() !== chatId) {return null;}
             set({
                 currentChatId: chatId,
                 currentScope: { id: 1 },
@@ -129,8 +131,10 @@ export const createCoreSlice: StateCreator<any, [], [], CoreState> = (set, get) 
     },
 
     setLastSummarizedFloor: async (floor) => {
-        await chatManager.updateState({ last_summarized_floor: floor });
-        set({ lastSummarizedFloor: floor });
+        const chatId = getCurrentChatId();
+        if (!chatId) {return;}
+        await chatManager.updateState({ last_summarized_floor: floor }, chatId);
+        if (getCurrentChatId() === chatId) {set({ lastSummarizedFloor: floor });}
     },
 
     setProcessing: (isProcessing) => set({ isProcessing })

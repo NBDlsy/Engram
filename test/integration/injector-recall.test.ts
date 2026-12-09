@@ -1,0 +1,360 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { injector } from '@/modules/rag/injection/Injector';
+import { retriever } from '@/modules/rag/retrieval/Retriever';
+import { preprocessor } from '@/modules/preprocessing';
+import { MacroService, TavernEventType } from '@/integrations/tavern';
+
+const handlers = new Map<string, (...args: any[]) => any>();
+let context: any;
+beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    context = {
+        chatId: 'injector-A',
+        chat: [{ name: 'User', is_user: true, mes: 'Alice' }],
+        eventSource: {
+            on: (event: string, handler: any) => {
+                const previous = handlers.get(event);
+                handlers.set(event, previous ? async (...args: any[]) => { await previous(...args); await handler(...args); } : handler);
+            }
+        },
+        extensionSettings: {
+            engram: {
+                apiSettings: {
+                    recallConfig: {
+                        enabled: false,
+                        useKeywordRecall: true,
+                        usePreprocessing: false
+                    }
+                }
+            }
+        }
+    };
+    vi.mocked(window.SillyTavern.getContext).mockReturnValue(context);
+    vi.spyOn(preprocessor, 'getConfig').mockReturnValue({
+        enabled: false
+    } as any);
+    vi.spyOn(MacroService, 'refreshCache').mockResolvedValue();
+    vi.spyOn(MacroService, 'refreshCacheWithNodes').mockResolvedValue();
+    vi.spyOn(retriever, 'search').mockResolvedValue({
+        nodes: [{ id: 'event', summary: 'memory' }],
+        entries: []
+    } as any);
+    injector.init();
+    await handlers.get(TavernEventType.CHAT_CHANGED)!();
+});
+afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+});
+
+it('仅关键词模式会执行检索并注入召回结果', async () => {
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(
+        [{ id: 'event', summary: 'memory' }],
+        [], expect.any(Function)
+    );
+});
+
+it('关闭全部召回功能时不执行检索', async () => {
+    context.extensionSettings.engram.apiSettings.recallConfig.useKeywordRecall = false;
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).not.toHaveBeenCalled();
+});
+
+it('检索返回前切换聊天时，不能将旧结果注入新聊天', async () => {
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        context.chatId = 'injector-B';
+        return {
+            nodes: [{ id: 'old-event', summary: 'A memory' }],
+            entries: []
+        } as any;
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+it('离开聊天后又返回同一聊天，旧请求也不能覆盖当前召回', async () => {
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        context.chatId = 'injector-B'; await handlers.get(TavernEventType.CHAT_CHANGED)!();
+        context.chatId = 'injector-A'; context.chat = [{ name: 'User', is_user: true, mes: '新的问题' }];
+        await handlers.get(TavernEventType.CHAT_CHANGED)!();
+        return { nodes: [{ id: 'old-event', summary: '旧请求结果' }], entries: [] } as any;
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+it('等待检索时本轮消息被编辑，不注入旧问题的结果', async () => {
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        context.chat[0].mes = '修改后的问题';
+        return { nodes: [{ id: 'old-event', summary: '旧问题结果' }], entries: [] } as any;
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+it('纯关键词模式保留本轮用户输入里的标签原文', async () => {
+    const original = '请解释 <think>用户的原始数据</think> 这段内容';
+    context.chat[0].mes = original;
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(context.chat[0].mes).toBe(original);
+});
+
+it('生成信号取消后，不应用晚到的召回结果', async () => {
+    const controller = new AbortController();
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        controller.abort(); return { nodes: [{ id: 'old', summary: '旧结果' }], entries: [] } as any;
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false, signal: controller.signal }, false);
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+it('取消后立即重试同一消息，旧任务未返回也不会阻止新召回', async () => {
+    const controller = new AbortController();
+    let finishOld!: (result: any) => void;
+    vi.mocked(retriever.search).mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }));
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    const oldParams = { automatic_trigger: false, signal: controller.signal };
+    const oldRun = handle('normal', oldParams, false);
+    await vi.waitFor(() => expect(retriever.search).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+    finishOld({ nodes: [{ id: 'old', summary: '旧结果' }], entries: [] });
+    await oldRun;
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledTimes(1);
+    expect(context.chat[0]._engram_processed).toBe(true);
+});
+
+it('取消的召回结束后，重新生成不能沿用未完成的缓存', async () => {
+    const controller = new AbortController();
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        controller.abort(); return { nodes: [], entries: [] };
+    });
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    const params = { automatic_trigger: false, signal: controller.signal };
+    await handle('normal', params, false);
+    await handle('regenerate', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it('等待检索时消息被修改，下一次请求仍可检索新问题', async () => {
+    vi.mocked(retriever.search).mockImplementationOnce(async () => {
+        context.chat[0].mes = '修改后的问题';
+        return { nodes: [], entries: [] };
+    });
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenLastCalledWith('修改后的问题', undefined);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it.each(['regenerate', 'swipe'])('已有助手回复时，%s 能重新召回编辑后的用户问题', async type => {
+    context.chat[0]._engram_processed = true;
+    context.chat[0].mes = '编辑后的问题';
+    context.chat.push({ name: 'Assistant', is_user: false, mes: '待替换的回复' });
+    await handlers.get(TavernEventType.MESSAGE_EDITED)!(0);
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(type, { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledWith('编辑后的问题', undefined);
+});
+
+it('已成功追加预处理内容的消息，在重新生成时不再次追加', async () => {
+    enableAgentic([]);
+    vi.mocked(preprocessor.getConfig).mockReturnValue({ enabled: true, autoTrigger: true, templateId: 'append' } as any);
+    context.extensionSettings.engram.apiSettings.promptTemplates = [{ id: 'append', injectionMode: 'append' }];
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: '补充信息', query: null,
+        rawOutput: '', processingTime: 0, agenticRecalls: [] });
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: true });
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(context.chat[0].mes).toBe('Alice\n\n补充信息');
+    await vi.advanceTimersByTimeAsync(1000);
+    context.chat.push({ is_user: false, mes: '已有回复' });
+    await handlers.get(TavernEventType.GENERATION_ENDED)!();
+    await handle('regenerate', { automatic_trigger: false }, false);
+    expect(preprocessor.process).toHaveBeenCalledTimes(1);
+    expect(context.chat[0].mes).toBe('Alice\n\n补充信息');
+});
+
+it('Agentic 无效后仍保留没有正文改写的检索增强词', async () => {
+    enableAgentic([{ id: 'missing', score: 0.9, reason: '' }]);
+    vi.mocked(preprocessor.process).mockResolvedValue({
+        success: true, output: null, query: 'Alice的旧约定', rawOutput: '', processingTime: 0,
+        agenticRecalls: [{ id: 'missing', score: 0.9, reason: '' }]
+    });
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
+        nodes: [], entries: [], agenticDecisionAccepted: false
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', ['Alice的旧约定']);
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('Agentic 异常发生时若已切换聊天，不再用旧输入触发新聊天的兜底检索', async () => {
+    enableAgentic([{ id: 'old', score: 0.9, reason: '' }]);
+    vi.spyOn(retriever, 'agenticSearch').mockImplementationOnce(async () => {
+        context.chatId = 'injector-B';
+        throw new Error('old request failed');
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).not.toHaveBeenCalled();
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+function enableAgentic(recalls: any[] | undefined) {
+    Object.assign(context.extensionSettings.engram.apiSettings.recallConfig, {
+        enabled: true,
+        useAgenticRAG: true,
+        usePreprocessing: true
+    });
+    vi.mocked(preprocessor.getConfig).mockReturnValue({
+        enabled: true,
+        autoTrigger: true
+    } as any);
+    vi.spyOn(preprocessor, 'process').mockResolvedValue({
+        success: true,
+        output: null,
+        query: null,
+        rawOutput: '',
+        processingTime: 0,
+        agenticRecalls: recalls
+    });
+}
+
+it('Agentic 有效空列表清除历史事件选择，不能被关键词事件兜底覆盖', async () => {
+    enableAgentic([]);
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
+        nodes: [],
+        entries: [],
+        recalledEntities: [],
+        agenticDecisionAccepted: true
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.agenticSearch).toHaveBeenCalledWith([], {
+        query: 'Alice'
+    });
+    expect(retriever.search).not.toHaveBeenCalled();
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('Agentic 事件为空但实体命中时，显式传递归档实体且不补入关键词事件', async () => {
+    enableAgentic([]);
+    const entities = [{ id: 'alice', description: '完整设定' }];
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
+        nodes: [],
+        entries: [],
+        recalledEntities: entities,
+        agenticDecisionAccepted: true
+    } as any);
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).not.toHaveBeenCalled();
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(
+        [],
+        entities, expect.any(Function)
+    );
+});
+
+it('Agentic ID 全部无效时才允许传统检索兜底', async () => {
+    enableAgentic([{ id: 'missing', score: 0.9, reason: '' }]);
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
+        nodes: [],
+        entries: [],
+        agenticDecisionAccepted: false
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+});
+
+it('Agentic 请求失败时仍可降级关键词检索', async () => {
+    enableAgentic([{ id: 'event', score: 0.9, reason: '' }]);
+    vi.spyOn(retriever, 'agenticSearch').mockRejectedValue(
+        new Error('request failed')
+    );
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+});
+
+it('Agentic 决策无法解析时不当成有效空列表，仍使用传统检索', async () => {
+    enableAgentic(undefined);
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
+        nodes: [],
+        entries: []
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(retriever.agenticSearch).not.toHaveBeenCalled();
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+});
+
+it('传统检索为空也显式清除之前的事件和实体选择', async () => {
+    vi.mocked(retriever.search).mockResolvedValueOnce({
+        nodes: [],
+        entries: [],
+        recalledEntities: []
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
+});
+
+it('Agentic 返回前切换聊天时不能把旧事件或实体传给新聊天', async () => {
+    enableAgentic([{ id: 'old', score: 0.9, reason: '' }]);
+    vi.spyOn(retriever, 'agenticSearch').mockImplementationOnce(async () => {
+        context.chatId = 'injector-B';
+        return {
+            nodes: [{ id: 'old', summary: '旧记忆' }],
+            entries: [],
+            recalledEntities: [{ id: 'old-entity' }],
+            agenticDecisionAccepted: true
+        } as any;
+    });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
+        'normal',
+        { automatic_trigger: false },
+        false
+    );
+    expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});

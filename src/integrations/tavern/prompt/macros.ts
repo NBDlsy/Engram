@@ -5,6 +5,9 @@ import { WorldInfoService } from '@/integrations/tavern';
 import { useMemoryStore } from '@/state/memoryStore';
 import { ChatHistoryHelper } from '../chat/chatHistory';
 import { EjsProcessor } from './ejsProcessor';
+import { getCurrentChatId } from '../core/context';
+import { storyContextService } from '@/modules/memory/StoryContextService';
+import { clearAgenticDirectoryCache } from '@/modules/rag/retrieval/AgenticDirectory';
 
 declare global {
     interface Window {
@@ -28,6 +31,15 @@ declare global {
  */
 export class MacroService {
     private static isInitialized = false;
+    private static cacheEpoch = 0;
+    private static refreshVersions = { engram: 0, worldbook: 0, graph: 0 };
+
+    private static beginRefresh(kind: keyof typeof MacroService.refreshVersions): () => boolean {
+        const version = ++this.refreshVersions[kind];
+        const epoch = this.cacheEpoch;
+        const chatId = getCurrentChatId();
+        return () => epoch === this.cacheEpoch && version === this.refreshVersions[kind] && chatId === getCurrentChatId();
+    }
 
     /**
      * 初始化并注册所有 Engram 宏
@@ -36,7 +48,6 @@ export class MacroService {
         if (this.isInitialized) {return;}
 
         try {
-            // @ts-expect-error - SillyTavern 全局对象
             const context = window.SillyTavern?.getContext?.();
 
             if (!context?.registerMacro && !context?.macros) {
@@ -129,6 +140,8 @@ export class MacroService {
                 () => MacroService.cachedPureActiveEvents,
                 'Engram: 纯蓝灯事件摘要 (不含绿灯召回)'
             );
+            MacroService.registerMacro('engramCurrentContext', () => MacroService.getCurrentContext(),
+                'Engram: 当前剧情时间、场景和事项状态（含消息依据）');
 
             this.isInitialized = true;
             Logger.success('MacroService', '全局宏已注册', {
@@ -140,7 +153,6 @@ export class MacroService {
 
 
             // 监听聊天切换事件，刷新缓存
-            // @ts-expect-error
             const {eventSource} = context;
             if (eventSource) {
                 eventSource.on('chat_id_changed', () => {
@@ -151,6 +163,7 @@ export class MacroService {
 
                 // V1.0.1: 监听设置更新（通常包含人设描述变更）
                 eventSource.on('settings_updated', () => {
+                    clearAgenticDirectoryCache();
                     this.refreshCache().catch(error => Logger.warn('MacroService', '设置更新后刷新缓存失败', error));
                 });
             }
@@ -164,7 +177,10 @@ export class MacroService {
      * 清理所有缓存 (防止跨角色/对话泄露)
      */
     static clearCache(): void {
+        clearAgenticDirectoryCache();
+        this.cacheEpoch++;
         this.cachedSummaries = '';
+        this.cachedMemorySummaries = '';
         this.cachedWorldbookContext = '';
         this.cachedUserInput = '';
         this.cachedCharDescription = '';
@@ -176,12 +192,17 @@ export class MacroService {
         // Agentic RAG
         this.cachedAgenticIndex = '';
         this.cachedPureActiveEvents = '';
+        this.cachedStoryContext = '';
+        this.cachedRecallSelection = undefined;
     }
 
     // --- 缓存 ---
     private static cachedSummaries: string = '';
+    private static cachedMemorySummaries: string = '';
+    static getMemorySummaries(): string {return this.cachedMemorySummaries;}
     private static cachedWorldbookContext: string = '';
     private static cachedUserInput: string = '';
+    private static cachedRecallSelection?: { chatId: string | null; eventIds: string[]; entityIds: string[] };
     private static cachedCharDescription: string = '';
     // V0.9: 图谱数据缓存
     private static cachedGraphData: string = '';
@@ -196,12 +217,18 @@ export class MacroService {
     private static cachedAgenticIndex: string = '';
     // Agentic RAG: 纯蓝灯事件缓存
     private static cachedPureActiveEvents: string = '';
+    private static cachedStoryContext: string = '';
+    static getCurrentContext(): string {
+        return SettingsManager.get('apiSettings')?.recallConfig?.storyContext?.enabled === false ? '' : this.cachedStoryContext;
+    }
+    static getActiveEvents(): string {return this.cachedPureActiveEvents;}
 
     /**
      * 获取缓存的事件摘要
      */
     static getSummaries(): string {
-        return this.cachedSummaries;
+        return SettingsManager.get('apiSettings')?.recallConfig?.storyContext?.enabled === false
+            ? this.cachedMemorySummaries : this.cachedSummaries;
     }
 
     /**
@@ -229,11 +256,15 @@ export class MacroService {
      * 刷新所有缓存 (包括耗时的世界书扫描)
      * @param recalledIds 可选，RAG 召回的事件 ID 列表
      */
-    static async refreshCache(recalledIds?: string[]): Promise<void> {
+    static async refreshCache(recalledIds?: string[], recalledEntityIds?: string[], canApply?: () => boolean): Promise<void> {
+        if (canApply && !canApply()) {return;}
+        const epoch = this.cacheEpoch;
+        const chatId = getCurrentChatId();
         await Promise.all([
-            this.refreshEngramCache(recalledIds),
-            this.refreshWorldbookCache()
+            this.refreshEngramCache(recalledIds, recalledEntityIds, undefined, canApply),
+            this.refreshWorldbookCache(canApply)
         ]);
+        if (epoch !== this.cacheEpoch || chatId !== getCurrentChatId() || (canApply && !canApply())) {return;}
 
         // 刷新用户设定 (轻量)
         this.refreshUserPersona();
@@ -248,47 +279,69 @@ export class MacroService {
      * V1.0.2: 当未显式传入 recalledIds 时，自动从 BrainRecallCache 获取当前短期记忆
      * 这样所有使用 {{engramSummaries}} 的地方都能自动获得召回上下文
      */
-    static async refreshEngramCache(recalledIds?: string[]): Promise<void> {
+    static async refreshEngramCache(recalledIds?: string[], recalledEntityIds?: string[], storyOptions?: { throughFloor?: number; persist?: boolean }, canApply?: () => boolean): Promise<void> {
+        if (canApply && !canApply()) {return;}
+        const isFresh = this.beginRefresh('engram');
+        const isCurrent = () => isFresh() && (!canApply || canApply());
+        const chatId = getCurrentChatId();
         try {
             const store = useMemoryStore.getState();
+            const story = await storyContextService.refresh({ ...storyOptions, query: this.cachedUserInput });
+            if (!isCurrent()) {return;}
 
             // V1.0.2: 自动绑定 BrainRecallCache
             // 如果没有显式传入 recalledIds，则从 BrainRecallCache 获取当前短期记忆
-            let effectiveRecalledIds = recalledIds;
-            let effectiveEntityIds: string[] | undefined = undefined;
+            const cached = this.cachedRecallSelection?.chatId === chatId ? this.cachedRecallSelection : undefined;
+            let effectiveRecalledIds = recalledIds ?? cached?.eventIds;
+            let effectiveEntityIds = recalledEntityIds ?? cached?.entityIds;
 
             try {
                 // 动态导入避免循环依赖
                 const { brainRecallCache } = await import('@/modules/rag/retrieval/BrainRecallCache');
                 const snapshot = brainRecallCache.getShortTermSnapshot();
 
-                if (!effectiveRecalledIds && snapshot.length > 0) {
+                if (effectiveRecalledIds === undefined && snapshot.length > 0) {
                     effectiveRecalledIds = snapshot
                         .filter(slot => slot.category === 'event')
                         .map(slot => slot.id);
                 }
 
                 // 提取实体 ID
-                effectiveEntityIds = snapshot
-                    .filter(slot => slot.category === 'entity')
-                    .map(slot => slot.id);
+                if (effectiveEntityIds === undefined) {
+                    effectiveEntityIds = snapshot.filter(slot => slot.category === 'entity').map(slot => slot.id);
+                }
 
             } catch (error) {
                 Logger.debug('MacroService', 'BrainRecallCache 获取失败，跳过', error);
             }
 
-            // 1. 刷新事件摘要（带召回 ID）
-            this.cachedSummaries = await store.getEventSummaries(effectiveRecalledIds);
-
-            // 2. 刷新归档摘要
-            await this.refreshArchivedSummaries();
-
-            // 3. V1.0.0: 刷新实体状态 (带召回 ID)
-            this.cachedEntityStates = await store.getEntityStates(effectiveEntityIds);
-
-            // 4. Agentic RAG: 刷新目录索引和纯蓝灯事件
-            this.cachedAgenticIndex = await store.getAgenticIndex();
-            this.cachedPureActiveEvents = await store.getPureActiveEvents();
+            if (!isCurrent()) {return;}
+            // 先收集到局部快照，所有读取完成后一次性提交，防止混入其他聊天或旧请求。
+            const [summaries, archived, entities, index, activeEvents] = await Promise.all([
+                story.state.staleEventIds?.length ? store.getEventSummaries(effectiveRecalledIds, story.state.staleEventIds)
+                    : store.getEventSummaries(effectiveRecalledIds),
+                store.getArchivedEventSummaries(),
+                store.getEntityStates(effectiveEntityIds),
+                store.getAgenticIndex({ query: this.cachedUserInput, state: story.state,
+                    ...(SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG ? {} : { config: { mode: 'full' as const } }) }),
+                story.state.staleEventIds?.length ? store.getPureActiveEvents(story.state.staleEventIds) : store.getPureActiveEvents(),
+            ]);
+            if (!isCurrent()) {return;}
+            this.cachedStoryContext = story.text;
+            this.cachedMemorySummaries = summaries;
+            this.cachedSummaries = [story.text, summaries].filter(Boolean).join('\n\n');
+            this.cachedArchivedSummaries = archived;
+            this.cachedEntityStates = entities;
+            this.cachedAgenticIndex = index;
+            this.cachedPureActiveEvents = activeEvents;
+            // 新调用方显式提交完整选择；旧的单参数调用继续兼容类脑回退。
+            if (recalledEntityIds !== undefined || (cached && recalledIds !== undefined)) {
+                this.cachedRecallSelection = {
+                    chatId,
+                    eventIds: [...(effectiveRecalledIds || [])],
+                    entityIds: [...(effectiveEntityIds || [])]
+                };
+            }
 
             // 5. 刷新图谱数据 (可选，视性能而定)
             // Await this.refreshGraphCache();
@@ -306,11 +359,16 @@ export class MacroService {
      * 仅刷新世界书上下文 (耗时操作)
      * 涉及全量历史扫描，仅在初始化或明确需要时调用
      */
-    static async refreshWorldbookCache(): Promise<void> {
+    static async refreshWorldbookCache(canApply?: () => boolean): Promise<void> {
+        if (canApply && !canApply()) {return;}
+        const isFresh = this.beginRefresh('worldbook');
+        const isCurrent = () => isFresh() && (!canApply || canApply());
         try {
             // 刷新世界书上下文 (支持 EJS)
             const rawContext = await WorldInfoService.getActivatedWorldInfo();
+            if (!isCurrent()) {return;}
             const sanitized = await EjsProcessor.processEJSMacros([rawContext]);
+            if (!isCurrent()) {return;}
             this.cachedWorldbookContext = sanitized[0] || '';
 
             // 刷新角色描述
@@ -321,7 +379,7 @@ export class MacroService {
             });
         } catch (error) {
             Logger.debug('MacroService', '获取世界书内容失败', error);
-            this.cachedWorldbookContext = '';
+            if (isCurrent()) {this.cachedWorldbookContext = '';}
         }
     }
 
@@ -330,10 +388,11 @@ export class MacroService {
      * 输出结构化的 EventNode JSON（排除 embedding 等系统字段）
      */
     static async refreshGraphCache(): Promise<void> {
+        const isCurrent = this.beginRefresh('graph');
         try {
             const store = useMemoryStore.getState();
-            const events = await store.getAllEvents();
-            const entities = await store.getAllEntities();
+            const [events, entities] = await Promise.all([store.getAllEvents(), store.getAllEntities()]);
+            if (!isCurrent()) {return;}
 
             // 过滤掉 embedding 等系统字段
             const cleanEvents = events.map(e => ({
@@ -364,7 +423,7 @@ export class MacroService {
             });
         } catch (error) {
             Logger.warn('MacroService', '刷新图谱缓存失败', error);
-            this.cachedGraphData = JSON.stringify({ events: [], existingEntities: [] });
+            if (isCurrent()) {this.cachedGraphData = JSON.stringify({ events: [], existingEntities: [] });}
         }
     }
 
@@ -373,46 +432,16 @@ export class MacroService {
      * V1.0.3 Fix: 复用 getEventSummaries 逻辑，修复召回条目覆盖蓝灯事件和乱序问题
      * @param nodes RAG 召回的事件节点
      */
-    static async refreshCacheWithNodes(nodes: { id: string; summary: string }[]): Promise<void> {
-        try {
-            const recalledIds = nodes.map(n => n.id);
-            const store = useMemoryStore.getState();
-
-            // 1. 刷新事件摘要
-            this.cachedSummaries = await store.getEventSummaries(recalledIds);
-
-            // 2. V1.4.1: 同步刷新实体状态
-            try {
-                const { brainRecallCache } = await import('@/modules/rag/retrieval/BrainRecallCache');
-                const entityIds = brainRecallCache.getShortTermSnapshot()
-                    .filter(slot => slot.category === 'entity')
-                    .map(slot => slot.id);
-                this.cachedEntityStates = await store.getEntityStates(entityIds);
-            } catch (error) {
-                Logger.debug('MacroService', '刷新召回实体状态失败', error);
-            }
-
-            // 刷新世界书上下文 (支持 EJS)
-            try {
-                const rawContext = await WorldInfoService.getActivatedWorldInfo();
-                const sanitized = await EjsProcessor.processEJSMacros([rawContext]);
-                this.cachedWorldbookContext = sanitized[0] || '';
-            } catch (error) {
-                Logger.debug('MacroService', '获取世界书内容失败', error);
-                this.cachedWorldbookContext = '';
-            }
-
-            // 刷新角色描述
-            this.refreshCharDescription();
-
-            Logger.debug('MacroService', 'RAG 召回缓存已全面刷新', {
-                entityStatesLength: this.cachedEntityStates.length,
-                recalledCount: recalledIds.length,
-                summariesLength: this.cachedSummaries.length,
-            });
-        } catch (error) {
-            Logger.warn('MacroService', '刷新 RAG 召回缓存失败', error);
-        }
+    static async refreshCacheWithNodes(
+        nodes: { id: string; summary: string }[],
+        recalledEntities?: { id: string }[],
+        canApply?: () => boolean
+    ): Promise<void> {
+        await this.refreshCache(
+            [...new Set(nodes.map(node => node.id))],
+            recalledEntities === undefined ? undefined : [...new Set(recalledEntities.map(entity => entity.id))],
+            canApply
+        );
     }
 
     /**
@@ -434,7 +463,6 @@ export class MacroService {
      */
     private static refreshCharDescription(): void {
         try {
-            // @ts-expect-error
             const context = window.SillyTavern?.getContext?.();
             if (context?.characters && context.characterId >= 0) {
                 const char = context.characters[context.characterId];
@@ -450,23 +478,6 @@ export class MacroService {
      */
     static getDynamicChatHistoryLimit(): number {
         return ChatHistoryHelper.getDynamicChatHistoryLimit();
-    }
-
-    /**
-     * V0.9.2: 刷新归档摘要缓存
-     * 仅返回 is_archived=true 的事件摘要
-     */
-    private static async refreshArchivedSummaries(): Promise<void> {
-        try {
-            const store = useMemoryStore.getState();
-            this.cachedArchivedSummaries = await store.getArchivedEventSummaries();
-            Logger.debug('MacroService', '归档摘要缓存已刷新', {
-                length: this.cachedArchivedSummaries.length
-            });
-        } catch (error) {
-            Logger.warn('MacroService', '刷新归档摘要失败', error);
-            this.cachedArchivedSummaries = '';
-        }
     }
 
     /**
@@ -493,7 +504,6 @@ export class MacroService {
      */
     private static refreshCustomMacros(): void {
         try {
-            // @ts-expect-error
             const context = window.SillyTavern?.getContext?.();
             if (!context?.registerMacro) {
                 Logger.debug('MacroService', '酒馆 registerMacro 不可用，跳过自定义宏注册');
@@ -539,7 +549,6 @@ export class MacroService {
      * @param description 宏描述
      */
     private static registerMacro(name: string, handler: () => string, description: string) {
-        // @ts-expect-error
         const context = window.SillyTavern?.getContext?.();
 
         // 兼容性修复: 强制使用旧版 registerMacro API
