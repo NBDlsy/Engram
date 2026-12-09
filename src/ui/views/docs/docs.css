@@ -1,0 +1,315 @@
+.engram-docs-view .engram-docs-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    width: 100%;
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 28px 24px 56px;
+}
+
+#engram-docs-content {
+    min-width: 0;
+    color: var(--foreground);
+    font-size: 14px;
+    line-height: 1.8;
+    overflow-wrap: anywhere;
+}
+
+#engram-docs-content :is(h1, h2, h3, h4) {
+    color: var(--foreground);
+    font-weight: 600;
+    line-height: 1.45;
+    scroll-margin-top: 24px;
+}
+
+#engram-docs-content h1 {
+    margin: 0 0 16px;
+    font-size: 28px;
+    letter-spacing: -0.02em;
+}
+
+#engram-docs-content h2 {
+    margin: 36px 0 18px;
+    padding-top: 24px;
+    border-top: 1px solid var(--border);
+    font-size: 20px;
+}
+
+#engram-docs-content h3 {
+    margin: 24px 0 12px;
+    font-size: 16px;
+}
+
+#engram-docs-content h4 {
+    margin: 20px 0 12px;
+    font-size: 15px;
+}
+
+#engram-docs-content :is(h2, h3, h4) svg {
+    display: inline-block;
+    vertical-align: -0.1em;
+    margin-right: 4px;
+}
+
+#engram-docs-content p {
+    margin: 0 0 14px;
+    color: var(--muted-foreground);
+}
+
+#engram-docs-content :is(ul, ol) {
+    margin: 12px 0 20px;
+    padding-left: 1.5em;
+    color: var(--muted-foreground);
+}
+
+#engram-docs-content ul { list-style-type: disc; }
+#engram-docs-content ol { list-style-type: decimal; }
+#engram-docs-content li { margin: 6px 0; }
+
+#engram-docs-content strong {
+    color: var(--foreground);
+    font-weight: 600;
+}
+
+#engram-docs-content a {
+    color: var(--primary);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+#engram-docs-content blockquote {
+    margin: 20px 0;
+    padding: 14px 18px;
+    border-left: 3px solid var(--primary);
+    border-radius: 0 8px 8px 0;
+    background: color-mix(in srgb, var(--primary) 6%, var(--background));
+}
+
+#engram-docs-content blockquote p:last-child { margin-bottom: 0; }
+
+#engram-docs-content hr {
+    margin: 28px 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+}
+
+#engram-docs-content code {
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: var(--muted);
+    font-size: 0.9em;
+    white-space: pre-wrap;
+}
+
+#engram-docs-content pre {
+    max-width: 100%;
+    margin: 18px 0;
+    padding: 16px;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--muted);
+}
+
+#engram-docs-content pre code {
+    padding: 0;
+    white-space: pre;
+    overflow-wrap: normal;
+}
+
+#engram-docs-content :is(img, video) { max-width: 100%; }
+
+#engram-docs-content table {
+    width: 100%;
+    margin: 18px 0 22px;
+    border: 1px solid var(--border);
+    border-spacing: 0;
+    border-collapse: separate;
+    border-radius: 10px;
+    table-layout: fixed;
+    overflow: hidden;
+    background: var(--card);
+    font-size: 13px;
+    line-height: 1.75;
+}
+
+#engram-docs-content :is(th, td) {
+    padding: 12px 14px;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+}
+
+#engram-docs-content th {
+    background: var(--muted);
+    color: var(--muted-foreground);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+#engram-docs-content td { color: var(--muted-foreground); }
+#engram-docs-content td:first-child { color: var(--foreground); font-weight: 600; }
+#engram-docs-content tbody tr:last-child td { border-bottom: 0; }
+#engram-docs-content tbody tr:nth-child(even) {
+    background: color-mix(in srgb, var(--muted) 30%, var(--card));
+}
+
+#engram-docs-content table[data-columns="3"] th:first-child { width: 24%; }
+#engram-docs-content table[data-columns="3"] th:nth-child(2) { width: 40%; }
+#engram-docs-content table[data-columns="4"] th:first-child { width: 20%; }
+#engram-docs-content table[data-columns="4"] :is(th:nth-child(2), th:nth-child(3)) { width: 13%; }
+
+#engram-docs-content .guide-recommendations table[data-columns="3"] th:first-child { width: 28%; }
+#engram-docs-content .guide-recommendations table[data-columns="3"] th:nth-child(2) { width: 20%; }
+#engram-docs-content .guide-recommendations td:nth-child(2) strong { color: var(--primary); }
+
+#engram-docs-content .guide-summary {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin: 20px 0;
+}
+
+#engram-docs-content .guide-summary > div {
+    padding: 16px 18px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+}
+
+#engram-docs-content .guide-summary h3 { margin: 0 0 8px; font-size: 14px; }
+#engram-docs-content .guide-summary p { margin: 0; font-size: 13px; }
+#engram-docs-content .guide-summary strong { color: var(--primary); white-space: nowrap; }
+#engram-docs-content .bg-card h3 { margin: 0 0 8px; }
+
+.engram-docs-view .engram-docs-outline {
+    grid-row: 1;
+    min-width: 0;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.engram-docs-view .engram-docs-outline-title {
+    display: block;
+    margin-bottom: 10px;
+    color: var(--muted-foreground);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.engram-docs-view .engram-docs-outline-links {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+}
+
+.engram-docs-view .engram-docs-outline a {
+    flex-shrink: 0;
+    display: block;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--muted-foreground);
+    font-size: 12px;
+    line-height: 1.6;
+    text-decoration: none;
+}
+
+.engram-docs-view .engram-docs-outline a:hover {
+    color: var(--primary);
+    background: var(--muted);
+}
+
+.engram-docs-view .engram-docs-outline a:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+@media (min-width: 1100px) {
+    .engram-docs-view .engram-docs-layout {
+        grid-template-columns: minmax(0, 1fr) 180px;
+        gap: 36px;
+        padding: 36px 32px 64px;
+    }
+
+    .engram-docs-view .engram-docs-outline {
+        position: sticky;
+        top: 24px;
+        grid-column: 2;
+        align-self: start;
+        max-height: calc(100vh - 180px);
+        overflow-y: auto;
+        padding: 0 0 0 16px;
+        border-bottom: 0;
+        border-left: 1px solid var(--border);
+    }
+
+    .engram-docs-view .engram-docs-outline-links { flex-direction: column; }
+    .engram-docs-view .engram-docs-outline a { padding: 6px 8px; border: 0; }
+}
+
+@media (max-width: 720px) {
+    .engram-docs-view .engram-docs-layout { padding: 20px 16px 40px; gap: 20px; }
+    #engram-docs-content h1 { font-size: 24px; }
+    #engram-docs-content h2 { font-size: 18px; }
+    #engram-docs-content .guide-summary { grid-template-columns: minmax(0, 1fr); }
+
+    #engram-docs-content table {
+        display: block;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+    }
+
+    #engram-docs-content thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+
+    #engram-docs-content tbody { display: grid; gap: 12px; }
+
+    #engram-docs-content tbody tr {
+        display: grid;
+        min-width: 0;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--card);
+    }
+
+    #engram-docs-content tbody tr:nth-child(even) { background: var(--card); }
+
+    #engram-docs-content tbody td {
+        display: block;
+        min-width: 0;
+        padding: 6px 0;
+        border: 0;
+    }
+
+    #engram-docs-content tbody td:first-child {
+        margin-bottom: 6px;
+        padding: 0 0 10px;
+        border-bottom: 1px solid var(--border);
+        font-size: 14px;
+    }
+
+    #engram-docs-content tbody td:not(:first-child) {
+        display: block;
+    }
+
+    #engram-docs-content tbody td:not(:first-child)::before {
+        display: block;
+        content: attr(data-label);
+        margin-bottom: 2px;
+        color: var(--muted-foreground);
+        font-size: 12px;
+        font-weight: 400;
+    }
+}

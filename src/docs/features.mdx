@@ -1,64 +1,82 @@
 import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, Sparkles, Workflow, WandSparkles, Archive, Lock, Gauge } from 'lucide-react';
 
-# 功能指南（架构对齐版）
+# 功能指南
 
-> 这份指南按“**入口 → 处理链路 → 可观测性**”组织，覆盖当前版本的核心模块与操作要点。
+先按推荐配置开始使用，再查每项参数的具体作用。所有设置均在 **数据处理 → 召回配置**，调整后点击“保存”。
 
----
-
-## <Command className="inline-block w-4 h-4 align-text-bottom text-primary" /> 全局命令与导航
-
-<div className="p-4 rounded-lg border border-border bg-card my-4">
-  <p className="text-sm text-foreground leading-6">
-    通过顶部搜索（或 <code>/</code>）打开命令面板，可快速跳转页面、搜索文档、定位设置项与日志记录。
-  </p>
-  <ul className="mt-3 text-sm text-muted-foreground list-disc pl-5 space-y-1">
-    <li><span className="text-label">页面导航</span>：仪表盘、处理、记忆编辑、API 预设等。</li>
-    <li><span className="text-label">设置直达</span>：主题、模型开关、处理参数。</li>
-    <li><span className="text-label">内容检索</span>：文档条目、历史摘要、开发日志。</li>
-  </ul>
-</div>
-
----
-
-## <Workflow className="inline-block w-4 h-4 align-text-bottom text-primary" /> 工作流核心链路
-
-<div className="grid grid-cols-1 md:grid-cols-3 gap-4 my-6">
-  <div className="p-4 rounded-lg border border-border bg-card">
-    <h3 className="text-heading font-semibold mb-2">门面服务</h3>
-    <p className="text-sm text-muted-foreground">接收界面或事件请求，组装输入数据并调用工作流。</p>
+<div className="guide-summary">
+  <div>
+    <h3>关键词 · 找到相关记忆</h3>
+    <p>事件候选 <strong>50</strong>，实体候选 <strong>15</strong>；补充一层关系，关联上限 <strong>2 / 5</strong>。</p>
   </div>
-  <div className="p-4 rounded-lg border border-border bg-card">
-    <h3 className="text-heading font-semibold mb-2">工作流引擎</h3>
-    <p className="text-sm text-muted-foreground">按定义执行预设步骤，管理依赖、状态与控制流。</p>
+  <div>
+    <h3>类脑 · 保持话题连续</h3>
+    <p>工作记忆 <strong>20</strong>，短期记忆 <strong>35</strong>；强化系数 <strong>0.1</strong>，其余先保持默认。</p>
   </div>
-  <div className="p-4 rounded-lg border border-border bg-card">
-    <h3 className="text-heading font-semibold mb-2">原子步骤</h3>
-    <p className="text-sm text-muted-foreground">基于最小原子步骤（上下文获取、大模型调用、数据持久化）分发执行。</p>
+  <div>
+    <h3>最终预算 · 控制详情长度</h3>
+    <p>事件 <strong>12</strong>，实体 <strong>8</strong>；共享 <strong>4000 Token</strong>，相关性阈值 <strong>0.3</strong>。</p>
+  </div>
+  <div>
+    <h3>剧情状态 · 跟进时间与事项</h3>
+    <p><strong>开启</strong>时间与事项状态，展示上限 <strong>8</strong>；按真实消息校验日期和约定。</p>
   </div>
 </div>
 
----
+## 四项功能共存推荐配置
 
-## <Settings className="inline-block w-4 h-4 align-text-bottom text-primary" /> 运行时配置（Processing）
+下面用于让 **类脑召回＋关键词＋最终预算＋剧情状态**共同工作，优先采用本地检索，不依赖向量或重排 API。保留默认值与共存推荐值的区别：恢复默认后，工作记忆会回到 10、强化系数回到 0.2；要采用此方案，再手动改为 20 和 0.1。
 
-### 1) 总结策略（Summary）
-- **自动总结**：全局开关。
-- **楼层间隔**：控制记忆颗粒度，建议 `20 ~ 30`。
-- **缓冲层**：为“可编辑的最新消息区”留出安全窗口，避免刚写完就被固化。
+<div className="guide-recommendations">
 
-### 2) 精简策略（合并与压缩）
-- 当低层级事件摘要累计过多时自动触发合并。
-- 向上归纳形成更高层大纲，有效降低模型上下文压力。
-- 旧信息不会“凭空消失”，而是作为子节点被纳入层级化的树状结构。
+### 先设置开关
 
-### 3) 实体提取
-- 与剧情总结并行执行，自动更新角色、场景或重要物品的状态设定。
-- 活跃实体达到阈值后将触发自动归档机制，确保检索系统高效运转。
+| 设置 | 推荐值 | 设置目的 |
+| --- | --- | --- |
+| 启用 RAG 召回系统 | **开启** | 启用正常召回流程 |
+| 关键词召回、检索事件、检索实体 | **全部开启** | 提供事件及实体候选，不调用独立模型 API |
+| 向量检索 | **关闭** | 此方案使用本地关键词，不要求向量模型；向量初筛两个参数会灰显 |
+| Agentic RAG | **关闭** | 四项共存方案先不增加模型裁决；需要时按下面的扩展说明启用 |
+| LLM 预处理增强 | **关闭** | 不为普通关键词方案追加预处理调用 |
+| Rerank 重排序 | **关闭** | 保留本地排序，避免额外接口依赖 |
 
----
+### 关键词候选与关系
 
-## <Search className="inline-block w-4 h-4 align-text-bottom text-primary" /> RAG 检索与类脑缓存
+| 设置 | 推荐值 | 设置目的 |
+| --- | --- | --- |
+| 关键词事件候选 | **50** | 给类脑与最终筛选留出候选空间 |
+| 实体候选 | **15** | 限制直接命中和关联实体的共同规模 |
+| 补充一层关联实体 | **开启** | 补充已知关系背景 |
+| 每实体关联上限 / 关联总上限 | **2 / 5** | 控制关系扩散 |
+
+### 类脑参数
+
+| 设置 | 推荐值 | 设置目的 |
+| --- | --- | --- |
+| 类脑召回 | **开启** | 管理普通候选的连续性与竞争 |
+| 工作记忆 / 短期记忆 | **20 / 35** | 工作阶段留出余量，缓存保持适中规模 |
+| 强化 / 衰减 / 切换阈值 | **0.1 / 0.08 / 0.4** | 采用温和强化、默认衰减和切换敏感度 |
+| 最大阻尼 / Sigmoid 温度 | **0.1 / 0.15** | 限制单次增益，保持默认评分曲线 |
+| 厌倦阈值 / 惩罚 / 新人红利 | **5 / 0.1 / 0.2** | 让旧记忆适度让位，并给新候选机会 |
+| Rerank 门控 | **0.6，保持默认** | 兼容字段，不依靠它调优 |
+
+### 最终预算与剧情状态
+
+| 设置 | 推荐值 | 设置目的 |
+| --- | --- | --- |
+| 最终预算 | **开启** | 在类脑之后控制实际追加详情 |
+| 最终事件 / 最终实体 | **12 / 8** | 分别控制普通事件和归档实体详情 |
+| 召回 Token 预算 / 最终相关性阈值 | **4000 / 0.3** | 控制额外长度并排除弱相关候选 |
+| 剧情时间与事项状态 | **开启** | 用消息依据处理时间、场景和约定状态 |
+| 状态事项展示上限 | **8** | 展示必要相关事项，减少无关旧承诺 |
+
+</div>
+
+希望只由类脑管理普通候选时，可关闭最终预算，但上游关键词候选上限和来源校验仍然生效。工作记忆、实体候选、最终数量与活跃实体上限不是同一种容量，也不共用数据库名额。
+
+如果还需要 **Agentic＋类脑**：开启 Agentic 和相应 LLM 预处理，配置普通大语言模型、启用预处理及自动触发，选择支持召回决策的模板；向量仍关闭。目录建议 **完整模式关闭、记录 200、Token 6000、一次补查开启**，分别用于控制目录范围、长度并给缺失旧事件一次补查机会。在召回提示词中先要求**最多选 8～10 条事件**以控制长度。当前保护规则已经保证有效 Agentic 事件不会被类脑容量或最终预算裁掉，不再依靠放大类脑容量保住它们。
+
+## <Search className="inline-block w-4 h-4 align-text-bottom text-primary" /> 召回参数详解与推荐值
 
 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 my-6">
   <div className="p-4 rounded-lg border border-border bg-card">
@@ -87,13 +105,11 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
   </div>
 </div>
 
-### 召回参数详解与推荐值
-
 入口：**数据处理 → 召回配置**。修改后点击“保存”。以下建议值是开始试用的配置，准确率仍需根据真实对话和召回日志判断。
 
 三个阶段分别控制不同内容：候选上限决定先保留多少条检索结果，最终预算决定追加多少记忆详情，Agentic 目录预算决定召回模型先看到多少条事件索引。它们都不限制数据库保存的记忆总数。
 
-#### 向量初筛
+### 向量初筛
 
 | 参数 | 意思与实际作用 | 推荐值与设置目的 |
 | --- | --- | --- |
@@ -104,7 +120,7 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 “启用自动嵌入”在 **数据处理 → 向量化 → 嵌入设置**，控制相应自动记忆向量化任务。关闭自动嵌入后，已有或手动生成的记忆向量仍可检索。手动嵌入、查询向量与自动开关分别控制；当前文本导入还会在存在向量配置时尝试嵌入。
 
-#### 关键词候选与关系联想
+### 关键词候选与关系联想
 
 | 参数 | 意思与实际作用 | 推荐值与设置目的 |
 | --- | --- | --- |
@@ -116,11 +132,11 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 例如直接命中 A、B、C，每人最多关联 2 个，可能产生 6 个关联候选；总关联上限 5 会留下最多 5 个。如果实体候选只设 6，则优先保留 3 个直接命中，再补最多 3 个关联实体。关联实体不会自动带出它的全部历史事件，也不会凭空生成关系。
 
-**当前实现的合并限额：**关键词事件检索开启且候选数量大于 0 时，该数值也限制关键词与向量合并后的事件候选。向量 Top-K 50、关键词事件候选 30，合并后最多保留 30 个，而不是 80 个。
+> **当前实现的合并限额：**关键词事件检索开启且候选数量大于 0 时，该数值也限制关键词与向量合并后的事件候选。向量 Top-K 50、关键词事件候选 30，合并后最多保留 30 个，而不是 80 个。
 
 关键词事件候选或实体候选填 **0**，表示对应部分不提供候选；关联上限填 **0**，表示不补充关联实体。它们不会删除数据库资料。关键词事件候选为 0 也不会关闭独立向量检索。
 
-#### 最终召回预算
+### 最终召回预算
 
 | 参数 | 意思与实际作用 | 推荐值与设置目的 |
 | --- | --- | --- |
@@ -133,13 +149,13 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 例如事件详情用了约 2500 Token、预算为 4000，其他普通详情可用的空间约为 1500。实际入选也可能少于事件或实体数量上限。
 
-这些是**额外召回详情的预算，不是整段提示词的硬上限**。常驻、已入选的锁定记录及有效 Agentic 事件优先保留，可能超过数量或 Token；保护记录的长度也会占用剩余普通候选的预算。角色卡、世界书、聊天历史、剧情状态和 Agentic 目录另外产生长度。
+> 这些是**额外召回详情的预算，不是整段提示词的硬上限**。常驻、已入选的锁定记录及有效 Agentic 事件优先保留，可能超过数量或 Token；保护记录的长度也会占用剩余普通候选的预算。角色卡、世界书、聊天历史、剧情状态和 Agentic 目录另外产生长度。
 
 有效 Agentic 事件沿用模型选择，不被最终事件数量、相关性阈值或 Token 预算否决。想限制 Agentic 选取数量，应在召回提示词中写明“最多选择 8～10 条”等要求。
 
 最终事件数量、最终实体数量和 Token 预算填 **0** 表示不限制对应项目；最终相关性阈值填 **0** 表示不按此门槛排除候选。关闭整个预算开关还会跳过该阶段的重复内容筛选，与只把数量和 Token 填 0 的作用不同。
 
-#### 剧情时间与事项状态
+### 剧情时间与事项状态
 
 | 参数 | 意思与实际作用 | 推荐值与设置目的 |
 | --- | --- | --- |
@@ -150,7 +166,7 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 剧情状态说明真实消息支持的事实；类脑只调节记忆权重，不负责决定剧情日期或约定是否兑现。
 
-#### Agentic 目录与一次补查
+### Agentic 目录与一次补查
 
 目录是提供给召回模型的事件简要索引，包含 ID、标题、人物、地点、时间和因果。模型选好 ID 后，程序才读取完整记忆详情。这些设置只在使用 Agentic 时影响目录。
 
@@ -165,9 +181,9 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 补查过程是“第一次目录 → 模型明确提出补查词 → 新目录 → 最终事件 ID”。它沿用本地目录筛选，不需要向量模型；普通的有效空事件决策不会自动补查，也不自动补入关键词事件。
 
-旧提示词如果没有补查协议，系统会为兼容自动使用完整目录，目录限额可能不生效。需要这些预算和补查功能时，使用本次优化后的 Agentic 提示词。Agentic 与向量检索在当前界面互斥，关键词仍可补充实体背景及失败兜底。
+> 旧提示词如果没有补查协议，系统会为兼容自动使用完整目录，目录限额可能不生效。需要这些预算和补查功能时，使用本次优化后的 Agentic 提示词。Agentic 与向量检索在当前界面互斥，关键词仍可补充实体背景及失败兜底。
 
-### 类脑召回参数详解
+## 类脑召回参数详解
 
 入口：**数据处理 → 召回配置 → 类脑召回**。类脑在本地处理已经找到的候选，维护强化、衰减和竞争，不增加独立模型 API 调用；它仍需要关键词、向量或 Agentic 提供候选。
 
@@ -195,41 +211,9 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 
 旧配置里还可能保存 `evictionThreshold`（默认 0.25）、`mmrThreshold`（默认 0.85）：当前实现按容量竞争，未使用旧的分数淘汰门槛或 MMR 过滤。这些保留字段不必调节。`eventWorkingLimit`、`entityWorkingLimit` 是兼容的内部配额，默认未单独设置，目前这页没有独立控件，不需要寻找额外开关。
 
-部分旧参数代码使用“0 回退到默认值”的逻辑，例如强化、衰减、厌倦惩罚及新人加成，不能把它们填 0 当作关闭功能。需要停止类脑处理时使用类脑总开关。
+> 部分旧参数代码使用“0 回退到默认值”的逻辑，例如强化、衰减、厌倦惩罚及新人加成，不能把它们填 0 当作关闭功能。需要停止类脑处理时使用类脑总开关。
 
-### 四项功能共存推荐配置
-
-下面用于让 **类脑召回＋关键词＋最终预算＋剧情状态**共同工作，优先采用本地检索，不依赖向量或重排 API。保留默认值与共存推荐值的区别：恢复默认后，工作记忆会回到 10、强化系数回到 0.2；要采用此方案，再手动改为 20 和 0.1。
-
-| 设置 | 推荐值 | 设置目的 |
-| --- | --- | --- |
-| 启用 RAG 召回系统 | **开启** | 启用正常召回流程 |
-| 关键词召回、检索事件、检索实体 | **全部开启** | 提供事件及实体候选，不调用独立模型 API |
-| 向量检索 | **关闭** | 此方案使用本地关键词，不要求向量模型；向量初筛两个参数会灰显 |
-| Agentic RAG | **关闭** | 四项共存方案先不增加模型裁决；需要时按下面的扩展说明启用 |
-| LLM 预处理增强 | **关闭** | 不为普通关键词方案追加预处理调用 |
-| Rerank 重排序 | **关闭** | 保留本地排序，避免额外接口依赖 |
-| 关键词事件候选 | **50** | 给类脑与最终筛选留出候选空间 |
-| 实体候选 | **15** | 限制直接命中和关联实体的共同规模 |
-| 补充一层关联实体 | **开启** | 补充已知关系背景 |
-| 每实体关联上限 / 关联总上限 | **2 / 5** | 控制关系扩散 |
-| 类脑召回 | **开启** | 管理普通候选的连续性与竞争 |
-| 工作记忆 / 短期记忆 | **20 / 35** | 工作阶段留出余量，缓存保持适中规模 |
-| 强化 / 衰减 / 切换阈值 | **0.1 / 0.08 / 0.4** | 采用温和强化、默认衰减和切换敏感度 |
-| 最大阻尼 / Sigmoid 温度 | **0.1 / 0.15** | 限制单次增益，保持默认评分曲线 |
-| 厌倦阈值 / 惩罚 / 新人红利 | **5 / 0.1 / 0.2** | 让旧记忆适度让位，并给新候选机会 |
-| Rerank 门控 | **0.6，保持默认** | 兼容字段，不依靠它调优 |
-| 最终预算 | **开启** | 在类脑之后控制实际追加详情 |
-| 最终事件 / 最终实体 | **12 / 8** | 分别控制普通事件和归档实体详情 |
-| 召回 Token 预算 / 最终相关性阈值 | **4000 / 0.3** | 控制额外长度并排除弱相关候选 |
-| 剧情时间与事项状态 | **开启** | 用消息依据处理时间、场景和约定状态 |
-| 状态事项展示上限 | **8** | 展示必要相关事项，减少无关旧承诺 |
-
-希望只由类脑管理普通候选时，可关闭最终预算，但上游关键词候选上限和来源校验仍然生效。工作记忆、实体候选、最终数量与活跃实体上限不是同一种容量，也不共用数据库名额。
-
-如果还需要 **Agentic＋类脑**：开启 Agentic 和相应 LLM 预处理，配置普通大语言模型、启用预处理及自动触发，选择支持召回决策的模板；向量仍关闭。目录建议 **完整模式关闭、记录 200、Token 6000、一次补查开启**，分别用于控制目录范围、长度并给缺失旧事件一次补查机会。在召回提示词中先要求**最多选 8～10 条事件**以控制长度。当前保护规则已经保证有效 Agentic 事件不会被类脑容量或最终预算裁掉，不再依靠放大类脑容量保住它们。
-
-### 如何根据实际结果调整
+## 如何根据实际结果调整
 
 1. 看“开发日志 → 召回日志”，先判断记录是没有命中，还是被候选上限、类脑或最终预算排除。提高数量无法解决根本没有匹配的记录。
 2. 已命中但被候选上限排除时，提高对应候选数；被最终数量或 Token 排除时，调整最终预算。尽量一次只改一项。
@@ -237,15 +221,57 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 4. 关联人物太多时，把每实体关联降为 1、总关联降为 3，或关闭关联；只改变实体背景，不删除数据库资料。
 5. 额外提示词仍很长时，同时检查常驻/锁定记录、活跃实体、归档实体简略背景、世界书与聊天历史。最终预算并不是全部上下文的硬上限。
 
----
+## <Command className="inline-block w-4 h-4 align-text-bottom text-primary" /> 全局命令与导航
+
+<div className="p-4 rounded-lg border border-border bg-card my-4">
+  <p className="text-sm text-foreground leading-6">
+    通过顶部搜索（或 <code>/</code>）打开命令面板，可快速跳转页面、搜索文档、定位设置项与日志记录。
+  </p>
+  <ul className="mt-3 text-sm text-muted-foreground list-disc pl-5 space-y-1">
+    <li><span className="text-label">页面导航</span>：仪表盘、处理、记忆编辑、API 预设等。</li>
+    <li><span className="text-label">设置直达</span>：主题、模型开关、处理参数。</li>
+    <li><span className="text-label">内容检索</span>：文档条目、历史摘要、开发日志。</li>
+  </ul>
+</div>
+
+## <Workflow className="inline-block w-4 h-4 align-text-bottom text-primary" /> 工作流核心链路
+
+<div className="grid grid-cols-1 md:grid-cols-3 gap-4 my-6">
+  <div className="p-4 rounded-lg border border-border bg-card">
+    <h3 className="text-heading font-semibold mb-2">门面服务</h3>
+    <p className="text-sm text-muted-foreground">接收界面或事件请求，组装输入数据并调用工作流。</p>
+  </div>
+  <div className="p-4 rounded-lg border border-border bg-card">
+    <h3 className="text-heading font-semibold mb-2">工作流引擎</h3>
+    <p className="text-sm text-muted-foreground">按定义执行预设步骤，管理依赖、状态与控制流。</p>
+  </div>
+  <div className="p-4 rounded-lg border border-border bg-card">
+    <h3 className="text-heading font-semibold mb-2">原子步骤</h3>
+    <p className="text-sm text-muted-foreground">基于最小原子步骤（上下文获取、大模型调用、数据持久化）分发执行。</p>
+  </div>
+</div>
+
+## <Settings className="inline-block w-4 h-4 align-text-bottom text-primary" /> 运行时配置（Processing）
+
+### 1) 总结策略（Summary）
+- **自动总结**：全局开关。
+- **楼层间隔**：控制记忆颗粒度，建议 `20 ~ 30`。
+- **缓冲层**：为“可编辑的最新消息区”留出安全窗口，避免刚写完就被固化。
+
+### 2) 精简策略（合并与压缩）
+- 当低层级事件摘要累计过多时自动触发合并。
+- 向上归纳形成更高层大纲，有效降低模型上下文压力。
+- 旧信息不会“凭空消失”，而是作为子节点被纳入层级化的树状结构。
+
+### 3) 实体提取
+- 与剧情总结并行执行，自动更新角色、场景或重要物品的状态设定。
+- 活跃实体达到阈值后将触发自动归档机制，确保检索系统高效运转。
 
 ## <WandSparkles className="inline-block w-4 h-4 align-text-bottom text-primary" /> 意图与输入预处理
 
 - 在用户发送消息前将其拦截并交给判定模型处理。
 - 主要用于输出改写后的 `<output>` 正文；在搜索增强场景下会额外输出提取后的核心 `<query>`。
 - `<query>` 能立刻被传递给底层检索器，从而极大提高含糊指代词的精准命中率。
-
----
 
 ## <Database className="inline-block w-4 h-4 align-text-bottom text-primary" /> 记忆流（Memory Stream）
 
@@ -264,8 +290,6 @@ import { Database, Search, Layers, Command, Brain, Settings, Users, GitBranch, S
 ### <Sparkles className="inline-block w-4 h-4 align-text-bottom text-primary" /> 重新向量化
 - 修改摘要会使旧向量失效，后续可以通过“嵌入未处理”或重新嵌入生成新向量，避免旧文本向量误匹配。
 - 重新向量化成功后才替换已有向量，失败保留原数据；纯关键词和 Agentic 事件裁决不要求配置向量模型。
-
----
 
 ## <Archive className="inline-block w-4 h-4 align-text-bottom text-primary" /> 生命周期管理
 

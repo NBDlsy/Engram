@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -333,10 +333,7 @@ try {
                 assert.deepEqual(rows.find(row => row[0] === '工作记忆').slice(1, 3), ['10', '20']);
                 assert.deepEqual(rows.find(row => row[0] === '强化系数').slice(1, 3), ['0.2', '0.1']);
                 const combination = await evaluate(`(() => {
-                    const heading = Array.from(document.querySelectorAll('#engram-docs-content h3')).find(element => element.textContent === '四项功能共存推荐配置');
-                    let table = heading.nextElementSibling;
-                    while (table && table.tagName !== 'TABLE') {table = table.nextElementSibling;}
-                    return Array.from(table.querySelectorAll('tbody tr')).map(row => Array.from(row.cells).map(cell => cell.textContent.trim()));
+                    return Array.from(document.querySelectorAll('#engram-docs-content .guide-recommendations tbody tr')).map(row => Array.from(row.cells).map(cell => cell.textContent.trim()));
                 })()`);
                 assert.equal(combination.find(row => row[0] === '工作记忆 / 短期记忆')[1], '20 / 35');
                 assert.equal(combination.find(row => row[0] === '最终事件 / 最终实体')[1], '12 / 8');
@@ -345,10 +342,45 @@ try {
                 assert.equal(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content table')).every(table => {
                     const rect = table.getBoundingClientRect(); return rect.left >= -1 && rect.right <= innerWidth + 1;
                 })`), true, '桌面及窄屏指南表格不能超出视口');
+                assert.ok(await evaluate(`parseFloat(getComputedStyle(document.querySelector('#engram-docs-content h1')).fontSize) >= 24`), '文档标题应有清晰的字号层级');
+                assert.ok(await evaluate(`parseFloat(getComputedStyle(document.querySelector('#engram-docs-content h2')).marginTop) >= 24`), '章节之间应保留阅读间距');
+                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content tbody td')).every(cell => {
+                    const rect = cell.getBoundingClientRect();
+                    return cell.dataset.label && rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1;
+                })`), '每个参数单元格应完整显示，并具备窄屏列名');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#engram-docs-content tbody tr')).display`), scenario.mobile ? 'grid' : 'table-row', '窄屏应改为逐项卡片，桌面保持表格');
+                const captureGuide = async label => {
+                    if (!process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {return;}
+                    const directory = resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR);
+                    mkdirSync(directory, { recursive: true });
+                    const screenshot = await call('Page.captureScreenshot', { format: 'png' });
+                    writeFileSync(join(directory, `guide-${scenario.mobile ? 'mobile' : 'desktop'}-${label}.png`), Buffer.from(screenshot.data, 'base64'));
+                };
+                await captureGuide('overview');
+                const navigateGuide = title => evaluate(`Array.from(document.querySelectorAll('nav[aria-label="本页章节"] a')).find(link => link.textContent.trim() === ${JSON.stringify(title)}).click()`);
+                await navigateGuide('类脑召回参数详解');
+                const navigation = await evaluate(`(() => {
+                    const heading = Array.from(document.querySelectorAll('#engram-docs-content h2')).find(element => element.textContent === '类脑召回参数详解');
+                    const scroll = document.querySelector('#engram-layout-root main > div');
+                    return { top: scroll.scrollTop, headingTop: heading.getBoundingClientRect().top, scrollTop: scroll.getBoundingClientRect().top,
+                        height: scroll.clientHeight, totalHeight: scroll.scrollHeight, offset: getComputedStyle(heading).scrollMarginTop };
+                })()`);
+                await captureGuide('brain');
+                assert.ok(navigation.top > 0 && Math.abs(navigation.headingTop - navigation.scrollTop - 24) <= 2, `点击目录应在文档内容区定位到对应章节：${JSON.stringify(navigation)}`);
+                await navigateGuide('召回参数详解与推荐值');
+                await captureGuide('parameters');
                 await evaluate(`(() => { const field = document.querySelector('input[placeholder="搜索文档..."]');
                     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '共存');
                     field.dispatchEvent(new Event('input', { bubbles: true })); })()`);
                 await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '功能指南') && !Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '项目介绍')`);
+                await evaluate(`(() => { const field = document.querySelector('input[placeholder="搜索文档..."]');
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '');
+                    field.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '项目介绍')`);
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '项目介绍').click()`);
+                await waitFor(`!!document.querySelector('nav[aria-label="本页章节"] a[href^="#engram-doc-intro-"]')`);
+                assert.equal(await evaluate(`document.querySelector('#engram-layout-root main > div').scrollTop`), 0, '切换文档后应回到顶部');
+                assert.ok(await evaluate(`!document.querySelector('nav[aria-label="本页章节"] a[href^="#engram-doc-features-"]')`), '切换文档后应更新章节目录');
                 assert.deepEqual(await evaluate('window.__errors'), []);
             }
             if (scenario.recallControls) {

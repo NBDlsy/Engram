@@ -5,19 +5,35 @@
  * 使用 LayoutTabs (Portal 到 Header) 实现无框流体设计
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import { LayoutTabs } from '@/ui/components/layout/LayoutTabs';
 import { DOCS } from '@/docs';
 import type { Tab } from '@/ui/components/layout/TabPills';
+import './docs.css';
 
 interface DocsViewProps {
     initialTab?: string;
 }
 
+// 文档沿用 MainLayout 的滚动区域，避免叠加第二层滚动条。
+const findScrollContainer = (element: HTMLElement | null): HTMLElement | null => {
+    let container = element?.parentElement || null;
+    while (container?.closest('.engram-app-root')) {
+        if (['auto', 'scroll'].includes(getComputedStyle(container).overflowY)) {
+            return container;
+        }
+        container = container.parentElement;
+    }
+    return null;
+};
+
 export const DocsView: React.FC<DocsViewProps> = ({ initialTab }) => {
     const [activeDocId, setActiveDocId] = useState<string>(initialTab || DOCS[0]?.id || '');
     const [searchQuery, setSearchQuery] = useState('');
+    const contentRef = useRef<HTMLElement>(null);
+    const scrollRef = useRef<HTMLDivElement>(null);
+    const [outline, setOutline] = useState<{ id: string; title: string }[]>([]);
 
     // 监听 initialTab 变化
     React.useEffect(() => {
@@ -54,6 +70,32 @@ export const DocsView: React.FC<DocsViewProps> = ({ initialTab }) => {
 
     const ActiveComponent = activeDoc?.component;
 
+    React.useEffect(() => {
+        const content = contentRef.current;
+        findScrollContainer(scrollRef.current)?.scrollTo({ top: 0, behavior: 'instant' });
+        if (!content) {
+            setOutline([]);
+            return;
+        }
+
+        // 沿用 MDX 的原生表格，为窄屏逐项阅读提供列名。
+        content.querySelectorAll('table').forEach(table => {
+            const headers = Array.from(table.querySelectorAll('thead th'));
+            table.dataset.columns = String(headers.length);
+            headers.forEach(header => header.setAttribute('scope', 'col'));
+            table.querySelectorAll('tbody tr').forEach(row => {
+                Array.from(row.children).forEach((cell, index) => {
+                    cell.setAttribute('data-label', headers[index]?.textContent?.trim() || '');
+                });
+            });
+        });
+
+        setOutline(Array.from(content.querySelectorAll('h2')).map((heading, index) => {
+            heading.id = `engram-doc-${activeDocId}-${index}`;
+            return { id: heading.id, title: heading.textContent?.trim() || '' };
+        }));
+    }, [activeDocId, ActiveComponent]);
+
     // 搜索输入框作为右侧 actions
     const searchAction = (
         <div className="relative">
@@ -71,7 +113,7 @@ export const DocsView: React.FC<DocsViewProps> = ({ initialTab }) => {
     );
 
     return (
-        <div className="h-full flex flex-col">
+        <div className="engram-docs-view min-w-0">
             {/* Portal 到 Header 的 Tabs */}
             <LayoutTabs
                 tabs={tabs}
@@ -81,48 +123,36 @@ export const DocsView: React.FC<DocsViewProps> = ({ initialTab }) => {
             />
 
             {/* 文档内容区 */}
-            <div className="flex-1 overflow-y-auto overflow-x-hidden">
-                <div className="w-full max-w-none px-4 py-4 md:px-6 lg:px-8">
+            <div ref={scrollRef}>
+                <div className="engram-docs-layout">
                     {ActiveComponent ? (
                         <>
-                            <style>{`
-                                #engram-docs-content {
-                                    width: 100%;
-                                    max-width: 100%;
-                                }
-                                #engram-docs-content * {
-                                    max-width: 100% !important;
-                                    white-space: normal !important;
-                                    word-wrap: break-word !important;
-                                    overflow-wrap: break-word !important;
-                                    box-sizing: border-box !important;
-                                }
-                                #engram-docs-content p {
-                                    margin-bottom: 1em !important;
-                                }
-                                #engram-docs-content pre {
-                                    white-space: pre-wrap !important;
-                                    overflow-x: auto !important;
-                                }
-                                #engram-docs-content code {
-                                    white-space: pre-wrap !important;
-                                    word-break: break-all !important;
-                                }
-                            `}</style>
-                            <article id="engram-docs-content" className="prose prose-sm dark:prose-invert max-w-none
-                                              prose-headings:font-light prose-headings:tracking-tight
-                                              prose-h1:text-2xl prose-h1:text-primary prose-h1:mb-4 prose-h1:pb-2 prose-h1:border-b prose-h1:border-primary/20
-                                              prose-h2:text-lg prose-h2:text-primary/90 prose-h2:mt-6 prose-h2:mb-3
-                                              prose-h3:text-base prose-h3:text-foreground prose-h3:mt-4 prose-h3:mb-2
-                                              prose-p:text-muted-foreground prose-p:leading-relaxed
-                                              prose-li:text-muted-foreground
-                                              prose-code:bg-muted/50 prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:font-normal
-                                              prose-pre:bg-muted/30 prose-pre:border prose-pre:border-border
-                                              prose-blockquote:border-primary/50 prose-blockquote:bg-primary/5 prose-blockquote:rounded-r-lg prose-blockquote:py-2
-                                              prose-strong:text-foreground prose-strong:font-medium
-                                              prose-a:text-primary prose-a:no-underline hover:prose-a:underline">
+                            <article ref={contentRef} id="engram-docs-content">
                                 <ActiveComponent />
                             </article>
+                            {outline.length > 0 && (
+                                <nav className="engram-docs-outline" aria-label="本页章节">
+                                    <span className="engram-docs-outline-title">本页目录</span>
+                                    <div className="engram-docs-outline-links">
+                                        {outline.map(section => (
+                                            <a key={section.id} href={`#${section.id}`} onClick={event => {
+                                                event.preventDefault();
+                                                const heading = document.getElementById(section.id);
+                                                const scroll = findScrollContainer(scrollRef.current);
+                                                if (heading && scroll) {
+                                                    const offset = parseFloat(getComputedStyle(heading).scrollMarginTop) || 0;
+                                                    scroll.scrollTo({
+                                                        top: scroll.scrollTop + heading.getBoundingClientRect().top - scroll.getBoundingClientRect().top - offset,
+                                                        behavior: 'instant',
+                                                    });
+                                                }
+                                            }}>
+                                                {section.title}
+                                            </a>
+                                        ))}
+                                    </div>
+                                </nav>
+                            )}
                         </>
                     ) : (
                         <div className="text-center text-muted-foreground py-12">
