@@ -1,8 +1,9 @@
 
 import type { RecallConfig, RerankConfig } from '@/config/types/rag';
+import { DEFAULT_BRAIN_RECALL_CONFIG } from '@/config/types/defaults';
 import { Switch } from '@/ui/components/core/Switch';
 import { NumberField } from '@/ui/components/form/FormComponents';
-import { AlertTriangle, BrainCircuit, Database, Layers, Network, Search, Sliders, Sparkles, Zap } from 'lucide-react';
+import { AlertTriangle, BrainCircuit, Database, Layers, Network, RotateCcw, Search, Sliders, Sparkles, Zap } from 'lucide-react';
 import React from 'react';
 
 interface RecallConfigFormProps {
@@ -21,6 +22,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
         onChange(newConfig);
     };
     const keywordEnabled = config.useKeywordRecall !== false;
+    const vectorEnabled = Boolean(config.enabled && config.useEmbedding);
     const canRerank = !config.useAgenticRAG && (config.useEmbedding || (keywordEnabled && config.enableEventKeyword !== false));
 
     return (
@@ -121,6 +123,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                                 向量检索 (Embedding)
                             </div>
                             <Switch
+                                id="engram-vector-recall-toggle"
                                 checked={config.useEmbedding}
                                 onChange={(val) => updateConfig({ useAgenticRAG: val ? false : config.useAgenticRAG, useEmbedding: val })}
                             />
@@ -179,10 +182,11 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
             </div>
 
             {/* 高级参数 */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-border/30">
+            <fieldset disabled={!vectorEnabled} data-testid="engram-vector-recall-parameters"
+                className="min-w-0 grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-border/30 disabled:opacity-50">
                 <NumberField
                     label="初筛数量 (Top-K)"
-                    description="从向量数据库中检索的候选数量"
+                    description="仅用于向量检索，保留达到相似度阈值的前 K 个事件"
                     min={1}
                     max={100}
                     value={config.embedding?.topK ?? 20}
@@ -196,7 +200,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
 
                 <NumberField
                     label="相似度阈值"
-                    description="过滤相关性过低的结果 (0.0 - 1.0)"
+                    description="仅过滤向量候选，不影响关键词召回 (0.0 - 1.0)"
                     min={0}
                     max={1}
                     step={0.05}
@@ -208,7 +212,8 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                         }
                     })}
                 />
-            </div>
+            </fieldset>
+            <p className="text-xs text-muted-foreground">开启 RAG 和向量检索后才能调整这两项。自动嵌入控制记忆向量的生成，关闭后仍可检索已有或手动生成的向量；查询仍需要向量模型。</p>
 
             <div className="space-y-4 pt-4 border-t border-border/30">
                 <h3 className="text-sm font-medium">关键词候选与关系联想</h3>
@@ -238,8 +243,14 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
             </div>
 
             <div className="space-y-4 pt-4 border-t border-border/30">
-                <h3 className="text-sm font-medium">最终召回预算</h3>
+                <div className="flex items-center justify-between gap-3">
+                    <label htmlFor="engram-final-recall-budget-toggle" className="text-sm font-medium">最终召回预算</label>
+                    <Switch id="engram-final-recall-budget-toggle" checked={config.selection?.enabled !== false}
+                        onChange={enabled => updateConfig({ selection: { ...config.selection, enabled } })} />
+                </div>
                 <p className="text-xs text-muted-foreground">控制额外召回的详情。常驻、锁定记录及有效 Agentic 事件优先保留；数量和 Token 填 0 表示不限制。</p>
+                <p className="text-xs text-muted-foreground">关闭后保留上游检索与类脑结果，跳过本阶段的数量、Token、相关性阈值及重复内容筛选。</p>
+                {config.selection?.enabled !== false && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <NumberField label="最终事件上限" description="关键词与向量合并后的额外事件数量" min={0} max={100}
                         value={config.selection?.eventLimit ?? 12}
@@ -259,6 +270,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                             onChange={rerankWeight => updateConfig({ rerankWeight })} />
                     )}
                 </div>
+                )}
             </div>
 
             {/* 类脑召回系统 (V0.9.5 实验性) */}
@@ -303,8 +315,8 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
             >
 
                 <div className="relative">
-                    <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <div
                                 className={`p-1.5 rounded-md transition-colors ${config.brainRecall?.enabled
                                     ? 'bg-primary/20 text-primary'
@@ -328,31 +340,25 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                                 实验性功能,不保证更好的召回效力
                             </span>
                         </div>
-                        <Switch
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button type="button" aria-label="恢复类脑默认参数"
+                            title="恢复默认参数，保留类脑当前启用状态"
+                            onClick={() => updateConfig({ brainRecall: { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: config.brainRecall?.enabled ?? false } })}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-border text-muted-foreground hover:text-foreground">
+                            <RotateCcw size={12} />恢复默认参数
+                        </button>
+                        <Switch id="engram-brain-recall-toggle"
                             checked={config.brainRecall?.enabled ?? false}
                             onChange={(val) => updateConfig({
-                                brainRecall: {
-                                    boredomPenalty: config.brainRecall?.boredomPenalty ?? 0.2,
-                                    boredomThreshold: config.brainRecall?.boredomThreshold ?? 3,
-                                    contextSwitchThreshold: config.brainRecall?.contextSwitchThreshold ?? 0.4,
-                                    decayRate: config.brainRecall?.decayRate ?? 0.08,
-                                    enabled: val,
-                                    evictionThreshold: config.brainRecall?.evictionThreshold ?? 0.25,
-                                    gateThreshold: config.brainRecall?.gateThreshold ?? 0.6,
-                                    maxDamping: config.brainRecall?.maxDamping ?? 3.0,
-                                    mmrThreshold: config.brainRecall?.mmrThreshold ?? 0.6,
-                                    newcomerBoost: config.brainRecall?.newcomerBoost ?? 0.3,
-                                    reinforceFactor: config.brainRecall?.reinforceFactor ?? 0.2,
-                                    shortTermLimit: config.brainRecall?.shortTermLimit ?? 35,
-                                    sigmoidTemperature: config.brainRecall?.sigmoidTemperature ?? 5.0,
-                                    workingLimit: config.brainRecall?.workingLimit ?? 10,
-                                },
+                                brainRecall: { ...DEFAULT_BRAIN_RECALL_CONFIG, ...config.brainRecall, enabled: val },
                             })}
                         />
+                        </div>
                     </div>
                     <p className="text-xs text-muted-foreground mt-2 pl-8 leading-relaxed">
                         模拟人脑记忆机制：强化、衰减、竞争淘汰、上下文感知。
                         <span className="opacity-70 ml-1">替代旧版黏性系统。</span>
+                        已入选的有效 Agentic 事件和锁定记录直接保留，不占普通候选的类脑竞争容量。
                     </p>
                 </div>
 

@@ -79,7 +79,7 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
         events: 50,
     },
     relationRecall: { enabled: true, perEntityLimit: 2, totalLimit: 5 },
-    selection: { eventLimit: 12, entityLimit: 8, maxTokens: 4000, minScore: 0.3 },
+    selection: { enabled: true, eventLimit: 12, entityLimit: 8, maxTokens: 4000, minScore: 0.3 },
     rerankWeight: 0.15,
     storyContext: { enabled: true, maxItems: 8 },
     agenticIndex: { mode: 'adaptive', maxRecords: 200, maxTokens: 6000, allowLookup: true },

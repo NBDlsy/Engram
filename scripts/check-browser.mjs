@@ -51,6 +51,7 @@ const server = createServer((req, res) => {
         const databaseExport = url.searchParams.has('export');
         const recall = url.searchParams.has('recall');
         const benchmark = url.searchParams.has('benchmark');
+        const featureGuide = url.searchParams.has('guide');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
         const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
         const styleFile = url.searchParams.has('legacy') ? 'dist/style.css' : manifest.css;
@@ -69,7 +70,7 @@ const server = createServer((req, res) => {
             }, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
                 chat: [], characters: [], characterId: null, chatId: ${sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : recall ? JSON.stringify('browser-recall-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                extensionSettings: ${featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
@@ -204,12 +205,18 @@ try {
         { name: '已选中 5 条记录时仍可选中重复', query: '?memory=1', memory: true, selectedFive: true },
         { name: '旧脚本长期缓存存在时加载新版本', query: '?memory=1&cached=1', memory: true, cached: true },
         { name: '旧清单固定入口转发到新版本', query: '?memory=1&legacy=1', memory: true },
+        { name: '归档实体筛选、单条及批量删除', query: '?memory=1', entityDeletion: true },
+        { name: '窄屏归档实体筛选、单条及批量删除', query: '?memory=1', entityDeletion: true, mobile: true },
         { name: '同步设置、立即同步去重与失败恢复', query: '?sync=1', sync: true },
         { name: '窄屏同步设置与手动上传', query: '?sync=1', sync: true, mobile: true },
         { name: '数据库单库、批量文件导入导出与错误预览', query: '?export=1', databaseExport: true },
         { name: '窄屏数据库勾选、全选与文件导入导出', query: '?export=1', databaseExport: true, mobile: true },
         { name: '召回第二阶段配置与纯关键词关联预览', query: '?recall=1', recall: true },
         { name: '窄屏召回预算配置与关联预览', query: '?recall=1', recall: true, mobile: true },
+        { name: '类脑默认参数恢复与最终预算开关', query: '?recall=1', recallControls: true },
+        { name: '窄屏类脑默认参数恢复与最终预算开关', query: '?recall=1', recallControls: true, mobile: true },
+        { name: '功能指南参数解释与共存推荐', query: '?guide=1', featureGuide: true },
+        { name: '窄屏功能指南参数解释与共存推荐', query: '?guide=1', featureGuide: true, mobile: true },
         { name: '第三阶段跨日、兑现及编辑回放', query: '?recall=1&story=1', recall: true, story: true },
         { name: '窄屏第三阶段状态设置与换回复回放', query: '?recall=1&story=1', recall: true, story: true, mobile: true },
         { name: '独立基准测试开关、实测、导出及停止', query: '?benchmark=1', benchmark: true },
@@ -315,6 +322,76 @@ try {
                 await waitFor(`!!document.querySelector('[data-testid="recall-benchmark-disabled"]')`);
                 assert.equal(await evaluate(`localStorage.getItem('engram-recall-benchmark-enabled')`), 'false');
                 assert.deepEqual(await evaluate('window.__errors'), [], '基准测试不得产生未处理异常');
+            }
+            if (scenario.featureGuide) {
+                await waitFor(`document.getElementById('engram-docs-content')?.textContent.includes('四项功能共存推荐配置')`);
+                const rows = await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content table tbody tr')).map(row => Array.from(row.cells).map(cell => cell.textContent.trim()))`);
+                const labels = rows.map(row => row[0]);
+                for (const label of ['初筛数量 (Top-K)', '相似度阈值', '关键词事件候选', '实体候选', '补充一层关联实体', '每个实体的关联上限', '关联实体总上限', '最终预算开关', '最终事件上限', '最终实体上限', '召回 Token 预算', '最终相关性阈值', '剧情时间与事项状态开关', '状态事项展示上限', 'Agentic 完整目录模式', 'Agentic 目录记录上限', 'Agentic 目录 Token 预算', '允许一次显式补查', '恢复默认参数', '工作记忆', '短期记忆', '强化系数', '衰减速率', '切换阈值', 'Rerank 门控', '最大阻尼', 'Sigmoid 温度', '厌倦阈值', '厌倦惩罚', '新人红利']) {
+                    assert.ok(labels.includes(label), `功能指南缺少参数：${label}`);
+                }
+                assert.deepEqual(rows.find(row => row[0] === '工作记忆').slice(1, 3), ['10', '20']);
+                assert.deepEqual(rows.find(row => row[0] === '强化系数').slice(1, 3), ['0.2', '0.1']);
+                const combination = await evaluate(`(() => {
+                    const heading = Array.from(document.querySelectorAll('#engram-docs-content h3')).find(element => element.textContent === '四项功能共存推荐配置');
+                    let table = heading.nextElementSibling;
+                    while (table && table.tagName !== 'TABLE') {table = table.nextElementSibling;}
+                    return Array.from(table.querySelectorAll('tbody tr')).map(row => Array.from(row.cells).map(cell => cell.textContent.trim()));
+                })()`);
+                assert.equal(combination.find(row => row[0] === '工作记忆 / 短期记忆')[1], '20 / 35');
+                assert.equal(combination.find(row => row[0] === '最终事件 / 最终实体')[1], '12 / 8');
+                assert.equal(combination.find(row => row[0] === '召回 Token 预算 / 最终相关性阈值')[1], '4000 / 0.3');
+                assert.ok(combination.every(row => row[2].length > 0), '每项推荐都需要设置目的');
+                assert.equal(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content table')).every(table => {
+                    const rect = table.getBoundingClientRect(); return rect.left >= -1 && rect.right <= innerWidth + 1;
+                })`), true, '桌面及窄屏指南表格不能超出视口');
+                await evaluate(`(() => { const field = document.querySelector('input[placeholder="搜索文档..."]');
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '共存');
+                    field.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '功能指南') && !Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '项目介绍')`);
+                assert.deepEqual(await evaluate('window.__errors'), []);
+            }
+            if (scenario.recallControls) {
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '召回配置').click()`);
+                await waitFor(`!!document.getElementById('engram-final-recall-budget-toggle')`);
+                const setNumber = (label, value) => evaluate(`(() => {
+                    const field = Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === ${JSON.stringify(label)}).parentElement.querySelector('input');
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, ${JSON.stringify(String(value))});
+                    field.dispatchEvent(new Event('input', { bubbles: true }));
+                })()`);
+                assert.equal(await evaluate(`document.getElementById('engram-final-recall-budget-toggle').getAttribute('aria-checked')`), 'true');
+                assert.equal(await evaluate(`document.querySelector('[data-testid="engram-vector-recall-parameters"] input').matches(':disabled')`), true);
+                await evaluate(`document.getElementById('engram-vector-recall-toggle').click()`);
+                await waitFor(`!document.querySelector('[data-testid="engram-vector-recall-parameters"] input').matches(':disabled')`);
+                assert.equal(await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.embeddingConfig?.enabled ?? false`), false, '关闭自动嵌入仍可配置已有向量的检索');
+                await setNumber('初筛数量 (Top-K)', 31);
+                await evaluate(`document.getElementById('engram-vector-recall-toggle').click()`);
+                await waitFor(`document.querySelector('[data-testid="engram-vector-recall-parameters"] input').matches(':disabled')`);
+                assert.equal(await evaluate(`Number(document.querySelector('[data-testid="engram-vector-recall-parameters"] input').value)`), 31, '关闭向量检索保留已设置的 TopK');
+                await setNumber('最终事件上限', 3);
+                await evaluate(`document.getElementById('engram-final-recall-budget-toggle').click()`);
+                await waitFor(`!Array.from(document.querySelectorAll('label')).some(label => label.textContent.trim() === '最终事件上限')`);
+                await evaluate(`document.getElementById('engram-brain-recall-toggle').click()`);
+                await waitFor(`Array.from(document.querySelectorAll('label')).some(label => label.textContent.trim() === '工作记忆')`);
+                for (const [label, value] of [['工作记忆', 6], ['短期记忆', 20], ['强化系数', 0.5], ['最大阻尼', 1], ['Sigmoid 温度', 5]]) {await setNumber(label, value);}
+                await evaluate(`document.querySelector('button[aria-label="恢复类脑默认参数"]').click()`);
+                const values = await evaluate(`Object.fromEntries(['工作记忆', '短期记忆', '强化系数', '最大阻尼', 'Sigmoid 温度'].map(name => [name, Number(Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === name).parentElement.querySelector('input').value)]))`);
+                assert.deepEqual(values, { '工作记忆': 10, '短期记忆': 35, '强化系数': 0.2, '最大阻尼': 0.1, 'Sigmoid 温度': 0.15 });
+                assert.equal(await evaluate(`document.getElementById('engram-brain-recall-toggle').getAttribute('aria-checked')`), 'true');
+                await evaluate(`document.getElementById('engram-brain-recall-toggle').click();`);
+                await evaluate(`document.querySelector('button[aria-label="恢复类脑默认参数"]').click()`);
+                assert.equal(await evaluate(`document.getElementById('engram-brain-recall-toggle').getAttribute('aria-checked')`), 'false');
+                await evaluate(`document.getElementById('engram-brain-recall-toggle').click()`);
+                await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.brainRecall?.enabled === true && window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.selection?.enabled === false`);
+                const saved = await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig`);
+                assert.equal(saved.selection.eventLimit, 3, '恢复类脑默认不改变最终预算参数');
+                assert.equal(saved.brainRecall.sigmoidTemperature, 0.15);
+                assert.equal(saved.embedding.topK, 31);
+                await evaluate(`document.getElementById('engram-final-recall-budget-toggle').click()`);
+                await waitFor(`Array.from(document.querySelectorAll('label')).some(label => label.textContent.trim() === '最终事件上限')`);
+                assert.equal(await evaluate(`Number(Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '最终事件上限').parentElement.querySelector('input').value)`), 3);
+                assert.deepEqual(await evaluate('window.__errors'), []);
             }
             if (scenario.recall) {
                 await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
@@ -654,6 +731,55 @@ try {
                 await waitFor(`window.__syncUploads === 5 && document.body.innerText.includes('已上传至服务端')`);
                 assert.equal(await evaluate(`JSON.parse(Object.values(window.__syncFiles)[0]).events[0].summary`), '失败后保留并重试的内容');
                 assert.deepEqual(await evaluate('window.__errors'), [], '同步操作不得产生未处理异常');
+            }
+            if (scenario.entityDeletion) {
+                await evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_browser-dedup');
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result, tx = db.transaction('entities', 'readwrite'), table = tx.objectStore('entities');
+                        table.clear();
+                        for (const [id, name, archived] of [['archive-1', 'Archived One', true], ['archive-2', 'Archived Two', true], ['archive-3', 'Archived Three', true], ['active-1', 'Active Person', false]]) {
+                            table.put({ id, name, type: 'char', description: name, aliases: [], profile: {}, is_archived: archived, last_updated_at: 1 });
+                        }
+                        tx.oncomplete = () => { db.close(); resolve(true); };
+                        tx.onerror = () => { db.close(); reject(tx.error); };
+                    };
+                })`);
+                const entityKeys = () => evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('Engram_browser-dedup');
+                    request.onsuccess = () => { const db = request.result, read = db.transaction('entities').objectStore('entities').getAllKeys();
+                        read.onsuccess = () => { db.close(); resolve(read.result); }; read.onerror = () => { db.close(); reject(read.error); }; };
+                    request.onerror = () => reject(request.error);
+                })`);
+                await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '实体')`);
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '实体').click()`);
+                await evaluate(`document.querySelector('button[title="刷新"]').click()`);
+                await waitFor(`!!document.querySelector('button[aria-label="删除实体 Active Person"]')`);
+                await evaluate(`document.querySelector('button[aria-label="删除实体 Active Person"]').parentElement.querySelector('input[type="checkbox"]').click()`);
+                await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
+                const filter = value => evaluate(`(() => { const element = document.querySelector('select[aria-label="实体归档筛选"]'); element.value = ${JSON.stringify(value)}; element.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+                await filter('archived');
+                await waitFor(`!document.querySelector('button[aria-label="删除实体 Active Person"]') && !document.querySelector('button[aria-label="删除选中项目 (1)"]')`);
+                await evaluate(`window.confirm = () => false; document.querySelector('button[aria-label="删除实体 Archived One"]').click()`);
+                assert.equal((await entityKeys()).length, 4, '取消单条删除保留数据库记录');
+                await evaluate(`window.confirm = () => true; document.querySelector('button[aria-label="删除实体 Archived One"]').click()`);
+                await waitFor(`!document.querySelector('button[aria-label="删除实体 Archived One"]')`);
+                await evaluate(`document.querySelector('button[aria-label="全选当前实体结果"]').click()`);
+                await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (2)"]')`);
+                assert.match(await evaluate(`document.querySelector('button[aria-label="删除选中项目 (2)"]').textContent`), /删除/);
+                await filter('active');
+                await waitFor(`!!document.querySelector('button[aria-label="删除实体 Active Person"]') && !document.querySelector('button[aria-label="删除选中项目 (2)"]')`);
+                await filter('archived');
+                await waitFor(`!!document.querySelector('button[aria-label="删除实体 Archived Two"]')`);
+                await evaluate(`document.querySelector('button[aria-label="全选当前实体结果"]').click()`);
+                await waitFor(`!!document.querySelector('button[aria-label="删除选中项目 (2)"]')`);
+                await evaluate(`window.confirm = () => false; document.querySelector('button[aria-label="删除选中项目 (2)"]').click()`);
+                assert.equal((await entityKeys()).length, 3, '取消批量删除保留记录');
+                await evaluate(`window.confirm = () => true; document.querySelector('button[aria-label="删除选中项目 (2)"]').click()`);
+                await waitFor(`!document.querySelector('button[aria-label="删除实体 Archived Two"]') && !document.querySelector('button[aria-label="删除实体 Archived Three"]')`);
+                assert.deepEqual(await entityKeys(), ['active-1'], '归档筛选下的批量删除保留活跃实体');
+                assert.deepEqual(await evaluate('window.__errors'), []);
             }
             if (scenario.memory) {
                 await waitFor("document.querySelector('button[title^=\"选中来源楼层\"]')?.disabled === false");

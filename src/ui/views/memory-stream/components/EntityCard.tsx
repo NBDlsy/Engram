@@ -6,7 +6,7 @@
  * 文本层级：heading(名称) → label(类型) → foreground(描述) → meta(别名)
  */
 import type { EntityNode } from '@/data/types/graph';
-import { Archive, ArchiveRestore, ChevronRight, Lock, LockOpen } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Lock, LockOpen, Trash2 } from 'lucide-react';
 import React from 'react';
 
 /**
@@ -43,6 +43,7 @@ interface EntityCardProps {
     onArchive?: (isArchived: boolean) => void;
     onToggleLock?: (isLocked: boolean) => void;
     checked?: boolean;
+    onDelete?: () => void;
 }
 
 export const EntityCard: React.FC<EntityCardProps> = ({
@@ -54,6 +55,7 @@ export const EntityCard: React.FC<EntityCardProps> = ({
     onArchive,
     onToggleLock,
     checked = false,
+    onDelete,
 }) => {
     const isArchived = entity.is_archived;
     const isLocked = entity.is_locked;
@@ -125,6 +127,11 @@ export const EntityCard: React.FC<EntityCardProps> = ({
                 </button>
 
                 {/* 箭头 */}
+                {onDelete && <button aria-label={`删除实体 ${entity.name}`} title="删除实体"
+                    onClick={event => { event.stopPropagation(); onDelete(); }}
+                    className="p-1.5 text-destructive hover:bg-destructive/10 rounded">
+                    <Trash2 size={14} />
+                </button>}
                 <ChevronRight size={16} className="text-meta" />
             </div>
         );
@@ -197,10 +204,15 @@ export const EntityCard: React.FC<EntityCardProps> = ({
                         e.stopPropagation();
                         onArchive?.(!isArchived);
                     }}
-                    title={isArchived ? '取消归档' : '将实体归档 (不再参与扫描召回)'}
+                    title={isArchived ? '取消归档' : '将实体归档，保留资料并按需召回'}
                 >
                     {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
                 </button>
+                {onDelete && <button aria-label={`删除实体 ${entity.name}`} title="删除实体"
+                    onClick={event => { event.stopPropagation(); onDelete(); }}
+                    className="p-1.5 text-destructive hover:bg-destructive/10 rounded">
+                    <Trash2 size={14} />
+                </button>}
             </div>
 
             {/* 描述文本 */}

@@ -3,7 +3,7 @@ import { EmptyState } from '@/ui/components/feedback/EmptyState';
 import { ChevronDown, RefreshCw, Search, Users } from 'lucide-react';
 import React from 'react';
 import { EntityCard } from '../components/EntityCard';
-import type { EntityGroupMode, EntitySortMode, ViewMode } from '../hooks/useMemoryStream';
+import type { EntityArchiveFilter, EntityGroupMode, EntitySortMode, ViewMode } from '../hooks/useMemoryStream';
 import type { EntityGroup } from '../utils/streamProcessors';
 
 interface EntityListProps {
@@ -16,6 +16,10 @@ interface EntityListProps {
     selectedId: string | null;
     entitySortMode: EntitySortMode;
     entityGroupMode: EntityGroupMode;
+    entityArchiveFilter: EntityArchiveFilter;
+    onArchiveFilterChange: (filter: EntityArchiveFilter) => void;
+    onCheckVisible: (checked: boolean) => void;
+    onDelete: (id: string) => void;
     setEntitySortMode: (mode: EntitySortMode) => void;
     setEntityGroupMode: (mode: EntityGroupMode) => void;
 
@@ -48,6 +52,10 @@ export const EntityList: React.FC<EntityListProps> = ({
     selectedId,
     entitySortMode,
     entityGroupMode,
+    entityArchiveFilter,
+    onArchiveFilterChange,
+    onCheckVisible,
+    onDelete,
     setEntitySortMode,
     setEntityGroupMode,
     onSelect,
@@ -65,6 +73,8 @@ export const EntityList: React.FC<EntityListProps> = ({
     }, [searchQuery]);
 
     const totalCount = groupedEntities.reduce((acc, g) => acc + g.count, 0);
+    const visibleEntities = groupedEntities.flatMap(group => group.children.flatMap(sub => sub.entities));
+    const allChecked = visibleEntities.length > 0 && visibleEntities.every(entity => checkedIds.has(entity.id));
 
     const toggleGroup = (key: string) => {
         setCollapsedGroups(prev => {
@@ -101,7 +111,19 @@ export const EntityList: React.FC<EntityListProps> = ({
                         />
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <select aria-label="实体归档筛选" value={entityArchiveFilter}
+                            onChange={event => onArchiveFilterChange(event.target.value as EntityArchiveFilter)}
+                            className="px-2 py-1 text-xs rounded border border-border bg-background text-foreground">
+                            <option value="all">全部实体</option>
+                            <option value="active">只看活跃</option>
+                            <option value="archived">只看已归档</option>
+                        </select>
+                        <button aria-label="全选当前实体结果" disabled={isLoading || totalCount === 0}
+                            onClick={() => onCheckVisible(!allChecked)}
+                            className="px-2 py-1 text-xs rounded border border-border text-foreground disabled:opacity-50">
+                            {allChecked ? '取消全选' : '全选当前结果'}
+                        </button>
                         <select
                             value={entityGroupMode}
                             onChange={(e) => setEntityGroupMode(e.target.value as EntityGroupMode)}
@@ -178,6 +200,7 @@ export const EntityList: React.FC<EntityListProps> = ({
                                                                     onCheck={(checked) => onCheck(entity.id, checked)}
                                                                     onArchive={(isArchived) => onArchive(entity.id, isArchived)}
                                                                     onToggleLock={(isLocked) => onToggleLock(entity.id, isLocked)}
+                                                                    onDelete={() => onDelete(entity.id)}
                                                                 />
                                                             ))}
                                                         </div>

@@ -103,7 +103,7 @@ export const ActionBar: React.FC<ActionBarProps> = ({
                     className="flex items-center gap-1 px-2 py-1.5 text-xs text-destructive hover:bg-destructive/10 rounded-md transition-colors"
                 >
                     <Trash2 size={12} />
-                    {!isMobile && `删除 (${checkedCount})`}
+                    {`删除 (${checkedCount})`}
                 </button>
             )}
 

@@ -19,6 +19,8 @@ import { KeywordRetrieveStep } from '@/modules/workflow/steps/rag/KeywordRetriev
 import { RerankMergeStep } from '@/modules/workflow/steps/rag/RerankMergeStep';
 import { VectorRetrieveStep } from '@/modules/workflow/steps/rag/VectorRetrieveStep';
 import { SelectRecallStep } from '@/modules/workflow/steps/rag/SelectRecallStep';
+import { BrainRecallStep } from '@/modules/workflow/steps/rag/BrainRecallStep';
+import { WorldbookMetricsService } from '@/integrations/tavern/worldbook/metrics';
 import { EntityRelationRecall, normalizeEntityRelations } from '@/modules/rag/retrieval/EntityRelations';
 import { scoreAndSort } from '@/modules/rag/retrieval/HybridScorer';
 import { extractRecallTerms, matchKey } from '@/modules/memory/EntityScanner';
@@ -121,6 +123,90 @@ beforeEach(async () => {
 afterEach(() => {
     MacroService.clearCache();
     vi.restoreAllMocks();
+});
+
+describe('类脑共存、保护记录与预算开关', () => {
+    it('关闭最终预算时完整透传，不计 Token、不追加阈值或内容去重', async () => {
+        config.selection = { enabled: false, eventLimit: 1, entityLimit: 1, maxTokens: 1, minScore: 1 };
+        const candidates = ['one', 'two'].map(id => ({ id, summary: '重复摘要', node: eventNode(id), keywordScore: 0.1 }));
+        const entities = ['alice', 'bob'].map(id => ({ ...entityNode(id, id), _keywordScore: 0.1 }));
+        const count = vi.spyOn(WorldbookMetricsService, 'countTokensBatch');
+        const context = job({ query: 'Alice' }, { recallConfig: config, candidates, recalledEntities: entities });
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates).toBe(candidates);
+        expect(context.data!.recalledEntities).toBe(entities);
+        expect(context.data!.selectionStats).toBeUndefined();
+        expect(count).not.toHaveBeenCalled();
+    });
+    it('旧配置没有预算 enabled 字段时，继续按原上限筛选', async () => {
+        config.selection = { eventLimit: 1, maxTokens: 0 };
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: ['one', 'two'].map(id => ({ id, summary: id, node: eventNode(id), keywordScore: 0.8 })) });
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates).toHaveLength(1);
+        expect(context.data!.filteredRecalls[0].reason).toBe('超过最终事件数量');
+    });
+    it('Agentic 选择超过类脑容量时仍全部保留，旧缓存不能带入其他事件', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 1, shortTermLimit: 2 };
+        config.selection = { eventLimit: 1, maxTokens: 1, minScore: 1 };
+        config.useAgenticRAG = true;
+        const events = Array.from({ length: 24 }, (_, index) => eventNode('agentic-' + index));
+        await getDbForChat(chatId).events.bulkPut(events);
+        brainRecallCache.setConfig(config.brainRecall);
+        brainRecallCache.nextRound();
+        brainRecallCache.process([{ id: 'old-unrelated', category: 'event', embeddingScore: 1, rerankScore: 1 }]);
+        const result = await retriever.agenticSearch(events.map(event => ({ id: event.id, score: 0.1, reason: '有效选择' })), { query: 'Bob' });
+        expect(new Set(result.nodes.map(event => event.id))).toEqual(new Set(events.map(event => event.id)));
+        expect(result.selectionStats?.protectedCount).toBe(24);
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+    it('锁定事件及实体绕过类脑淘汰，不占普通候选工作名额', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 1 };
+        const lockedEvent = eventNode('locked'); lockedEvent.is_locked = true;
+        const lockedEntity = entityNode('locked-person', 'Alice'); lockedEntity.is_locked = true;
+        await getDbForChat(chatId).entities.put(lockedEntity);
+        brainRecallCache.setConfig(config.brainRecall);
+        brainRecallCache.nextRound();
+        brainRecallCache.process([{ id: 'locked', category: 'event', embeddingScore: 1 }, { id: lockedEntity.id, category: 'entity', embeddingScore: 1 }]);
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: [{ id: 'locked', summary: '锁定记忆', node: lockedEvent, keywordScore: 0.01 },
+                ...['one', 'two'].map((id, index) => ({ id, summary: id, node: eventNode(id), keywordScore: 0.9 - index * 0.3 }))],
+            keywordEntityIds: [{ id: lockedEntity.id, score: 0.01, source: 'current', reliable: true, reason: '直接命中' }] });
+        const process = vi.spyOn(brainRecallCache, 'process');
+        await new BrainRecallStep().execute(context);
+        expect(context.data!.candidates.map((event: any) => event.id)).toEqual(['locked', 'one']);
+        expect(process.mock.calls[0][0].map(item => item.id)).toEqual(['one', 'two']);
+        expect(brainRecallCache.getShortTermSnapshot().some(item => item.id === 'locked' || item.id === lockedEntity.id)).toBe(false);
+        config.selection = { eventLimit: 1, entityLimit: 1, minScore: 1, maxTokens: 1 };
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates.map((event: any) => event.id)).toEqual(['locked']);
+        expect(context.data!.recalledEntities.map((entity: any) => entity.id)).toEqual([lockedEntity.id]);
+    });
+    it('Agentic 有效空决策在类脑开启且有旧缓存时也不补入历史事件', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 1 };
+        config.useAgenticRAG = true;
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        brainRecallCache.setConfig(config.brainRecall);
+        brainRecallCache.nextRound();
+        brainRecallCache.process([{ id: 'old-event', category: 'event', embeddingScore: 1 }]);
+        const result = await retriever.agenticSearch([], { query: 'Alice' });
+        expect(result.nodes).toEqual([]);
+        expect(result.agenticDecisionAccepted).toBe(true);
+        expect(result.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+    });
+    it('手动预览不改变类脑轮次或移除受保护的旧缓存', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        brainRecallCache.setConfig(config.brainRecall);
+        brainRecallCache.nextRound();
+        brainRecallCache.process([{ id: 'locked', category: 'event', embeddingScore: 1 }]);
+        const before = brainRecallCache.getShortTermSnapshot();
+        const locked = eventNode('locked'); locked.is_locked = true;
+        await new BrainRecallStep().execute(job({ isManualTest: true }, { recallConfig: config,
+            candidates: [{ id: locked.id, summary: locked.summary, node: locked, keywordScore: 0.8 }] }));
+        expect(brainRecallCache.getCurrentRound()).toBe(1);
+        expect(brainRecallCache.getShortTermSnapshot()).toEqual(before);
+    });
 });
 
 describe('第一阶段召回准确性', () => {
@@ -350,7 +436,7 @@ describe('第一阶段召回准确性', () => {
         expect(MacroService.getEntityStates()).not.toContain('完整设定-alice');
     });
 
-    it('Agentic 类脑处理每轮仅执行一次，事件与实体类别正确', async () => {
+    it('Agentic 事件直通，普通实体的类脑处理每轮仅执行一次', async () => {
         config.brainRecall = {
             ...DEFAULT_BRAIN_RECALL_CONFIG,
             enabled: true,
@@ -361,17 +447,18 @@ describe('第一阶段召回准确性', () => {
         await getDbForChat(chatId).events.put(eventNode('selected'));
         await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
         const nextRound = vi.spyOn(brainRecallCache, 'nextRound');
-        await retriever.agenticSearch(
+        const result = await retriever.agenticSearch(
             [{ id: 'selected', score: 0.9, reason: '相关' }],
             { query: 'Alice' }
         );
         expect(nextRound).toHaveBeenCalledTimes(1);
         expect(brainRecallCache.getShortTermSnapshot()).toEqual(
             expect.arrayContaining([
-                expect.objectContaining({ id: 'selected', category: 'event' }),
                 expect.objectContaining({ id: 'alice', category: 'entity' })
             ])
         );
+        expect(result.nodes.map(event => event.id)).toEqual(['selected']);
+        expect(brainRecallCache.getShortTermSnapshot().some(slot => slot.id === 'selected')).toBe(false);
     });
 
     it('预览装配不推进类脑轮次或写入召回日志', async () => {

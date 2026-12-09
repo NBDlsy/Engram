@@ -43,7 +43,7 @@ export const DOCS: DocCategory[] = [
         description: '完整了解处理链路、检索机制、记忆流与生命周期管理',
         icon: Settings,
         id: 'features',
-        keywords: ['功能', 'feature', 'rag', '总结', 'summary', 'vector', 'edit', 'trimmer', 'entity'],
+        keywords: ['功能', 'feature', 'rag', '总结', 'summary', 'vector', 'edit', 'trimmer', 'entity', '关键词', '关键词召回', '类脑', '类脑召回', '最终预算', '最终召回预算', '剧情状态', '剧情时间', 'Top-K', '相似度阈值', 'Agentic', '显式补查', '共存', '推荐值'],
         label: '功能指南',
     },
     {

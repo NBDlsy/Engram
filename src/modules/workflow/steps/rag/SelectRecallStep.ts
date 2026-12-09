@@ -53,6 +53,11 @@ export class SelectRecallStep implements IStep {
         const start = Date.now();
         const config: RecallConfig = context.data.recallConfig || DEFAULT_RECALL_CONFIG;
         const selection = { ...DEFAULT_RECALL_CONFIG.selection, ...config.selection };
+        if (selection.enabled === false) {
+            context.data.selectionStats = undefined;
+            context.data.recallSelectionTime = 0;
+            return;
+        }
         const eventLimit = bounded(selection.eventLimit, 12);
         const entityLimit = bounded(selection.entityLimit, 8);
         const maxTokens = bounded(selection.maxTokens, 4000);

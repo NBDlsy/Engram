@@ -33,14 +33,20 @@ export class BrainRecallStep implements IStep {
         const allEntities = db ? (await recallCorpusCache.read(db)).corpus.entities : [];
         WorkflowEngine.assertActive(context);
         const entityMap = new Map(allEntities.map(e => [e.id, e]));
+        const agentic = context.data.agenticDecisionAccepted === true || context.input?.mode === 'agentic';
+        const protectedEvents = candidates.filter(candidate => agentic || candidate.node?.is_locked);
+        const protectedEventIds = new Set(protectedEvents.map(candidate => candidate.id));
+        const protectedEntityIds = new Set(keywordEntityIds.filter(candidate => entityMap.get(candidate.id)?.is_locked).map(candidate => candidate.id));
 
         if (brainConfig.enabled && !context.input?.isManualTest) {
             brainRecallCache.setConfig(brainConfig);
             brainRecallCache.nextRound();
+            // 已入选的保护记录直通，释放其旧缓存槽位，类脑只竞争普通候选。
+            [...protectedEventIds, ...protectedEntityIds].forEach(id => brainRecallCache.forget(id));
 
             // 1. 转换实体候选并投入类脑系统更新强度
             const entityCandidates: RecallCandidate[] = keywordEntityIds
-                .filter(ke => entityMap.has(ke.id))
+                .filter(ke => entityMap.has(ke.id) && !protectedEntityIds.has(ke.id))
                 .map(ke => {
                     const entity = entityMap.get(ke.id)!;
                     return {
@@ -53,7 +59,7 @@ export class BrainRecallStep implements IStep {
                 });
 
             // 2. 转换普通事件候选
-            const mappedCandidates: RecallCandidate[] = candidates.map(c => {
+            const mappedCandidates: RecallCandidate[] = candidates.filter(candidate => !protectedEventIds.has(candidate.id)).map(c => {
                 let {rerankScore} = c;
                 if (rerankScore === undefined && config.useRerank) {
                     const baseScore = Math.max(c.embeddingScore || 0, c.keywordScore || 0);
@@ -80,7 +86,7 @@ export class BrainRecallStep implements IStep {
 
             // 3. 更新事件候选分数 (V1.4.5: 改为增量加成模式，不再直接覆盖)
             const candidateMap = new Map(candidates.map(c => [c.id, c]));
-            context.data.candidates = brainResults
+            context.data.candidates = [...protectedEvents, ...brainResults
                 .filter(slot => candidateMap.has(slot.id))
                 .map(slot => {
                     const original = candidateMap.get(slot.id)!;
@@ -96,7 +102,7 @@ export class BrainRecallStep implements IStep {
                         _brainIntensity: slot.finalScore,
                         hybridScore: Math.min(0.99, originalScore * brainBoost) // 保留原始强度用于可能的调试
                     };
-                });
+                })];
 
             // 4. P3 Fix: 关键词命中实体不再“永远保送”
             // 目标：保留关键词唤醒能力，但避免永久霸榜，仍然受类脑强度/衰减影响。
@@ -118,7 +124,7 @@ export class BrainRecallStep implements IStep {
                         _recallSource: ke.source,
                         _recallReason: ke.reason,
                         _keywordScore: ke.score,
-                        _recallWeight: brainSlot ? brainSlot.finalScore : clamped,
+                        _recallWeight: protectedEntityIds.has(entity.id) ? ke.score : brainSlot ? brainSlot.finalScore : clamped,
                     };
                 });
 

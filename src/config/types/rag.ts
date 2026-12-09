@@ -144,6 +144,8 @@ export interface RecallConfig {
     };
     /** 最终召回预算，与候选 TopK 独立；0 数量/Token 预算表示不限制。 */
     selection?: {
+        /** 缺省为 true；关闭后透传类脑结果，不追加最终筛选。 */
+        enabled?: boolean;
         eventLimit?: number;
         entityLimit?: number;
         maxTokens?: number;

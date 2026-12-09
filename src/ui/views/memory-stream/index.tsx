@@ -195,6 +195,10 @@ export const MemoryStream: React.FC<MemoryStreamProps> = ({ initialTab }) => {
                                 selectedId={ms.selectedId}
                                 entitySortMode={ms.entitySortMode}
                                 entityGroupMode={ms.entityGroupMode}
+                                entityArchiveFilter={ms.entityArchiveFilter}
+                                onArchiveFilterChange={ms.handleEntityArchiveFilter}
+                                onCheckVisible={ms.handleCheckVisibleEntities}
+                                onDelete={ms.handleDelete}
                                 setEntitySortMode={ms.setEntitySortMode}
                                 setEntityGroupMode={ms.setEntityGroupMode}
                                 onSelect={ms.handleSelect}

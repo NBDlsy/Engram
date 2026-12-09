@@ -99,12 +99,13 @@ export interface EntityGroup {
 export function filterEntities(
     entities: EntityNode[],
     pendingChanges: Map<string, Partial<EntityNode>>,
-    searchQuery: string
+    searchQuery: string,
+    archiveFilter: 'all' | 'active' | 'archived' = 'all'
 ): EntityNode[] {
     const result = entities.map(e => {
         const pending = pendingChanges.get(e.id);
         return pending ? { ...e, ...pending } as EntityNode : e;
-    });
+    }).filter(e => archiveFilter === 'all' || (archiveFilter === 'archived' ? Boolean(e.is_archived) : !e.is_archived));
 
     if (!searchQuery.trim()) {return result;}
 

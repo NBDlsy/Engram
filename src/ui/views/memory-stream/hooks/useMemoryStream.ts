@@ -15,6 +15,7 @@ export type ViewMode = 'browse' | 'edit';
 export type SortOrder = 'asc' | 'desc';
 export type EntitySortMode = 'updated_desc' | 'updated_asc' | 'name_asc';
 export type EntityGroupMode = 'none' | 'type' | 'archive';
+export type EntityArchiveFilter = 'all' | 'active' | 'archived';
 
 export interface GroupedEvent {
     key: number;
@@ -44,6 +45,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
     const [activeIds, setActiveIds] = useState<Set<string>>(new Set());
     const [entitySortMode, setEntitySortMode] = useState<EntitySortMode>('updated_desc');
     const [entityGroupMode, setEntityGroupMode] = useState<EntityGroupMode>('type');
+    const [entityArchiveFilter, setEntityArchiveFilter] = useState<EntityArchiveFilter>('all');
 
     // === 4. 编辑与修改状态 ===
     const [pendingChanges, setPendingChanges] = useState<Map<string, Partial<EventNode>>>(new Map());
@@ -133,7 +135,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
         return indices;
     }, [groupedEvents]);
 
-    const filteredEntities = useMemo(() => filterEntities(entities, pendingEntityChanges, debouncedSearchQuery), [entities, pendingEntityChanges, debouncedSearchQuery]);
+    const filteredEntities = useMemo(() => filterEntities(entities, pendingEntityChanges, debouncedSearchQuery, entityArchiveFilter), [entities, pendingEntityChanges, debouncedSearchQuery, entityArchiveFilter]);
 
     const groupedEntities = useMemo(() => groupEntities(filteredEntities, entitySortMode, entityGroupMode), [filteredEntities, entitySortMode, entityGroupMode]);
 
@@ -175,6 +177,14 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
             return newSet;
         });
     }, []);
+
+    const handleEntityArchiveFilter = useCallback((filter: EntityArchiveFilter) => {
+        setEntityArchiveFilter(filter);
+        setCheckedIds(new Set());
+    }, []);
+    const handleCheckVisibleEntities = useCallback((checked: boolean) => {
+        setCheckedIds(checked ? new Set(filteredEntities.map(entity => entity.id)) : new Set());
+    }, [filteredEntities]);
 
     const handleCloseEditor = useCallback(() => {
         setViewMode('browse');
@@ -293,9 +303,11 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
     }, [pendingChanges, pendingEntityChanges, store.updateEvents, store.updateEntities, loadEvents, loadEntities]);
 
     const handleDelete = useCallback(async (id: string) => {
+        if (viewTab === 'entities' && !confirm(`确定永久删除实体“${entities.find(entity => entity.id === id)?.name || id}”吗？删除后无法通过召回恢复。`)) {return;}
         try {
             if (viewTab === 'entities') {
                 await store.deleteEntity(id);
+                brainRecallCache.forget(id);
                 setEntities(prev => prev.filter(e => e.id !== id));
                 setPendingEntityChanges(prev => {
                     const newMap = new Map(prev);
@@ -312,12 +324,17 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
                 });
             }
             setSelectedId(null);
+            setCheckedIds(prev => { const next = new Set(prev); next.delete(id); return next; });
             setViewMode('browse');
+            if (viewTab === 'entities') {
+                const { MacroService } = await import('@/integrations/tavern/prompt/macros');
+                await MacroService.refreshEngramCache();
+            }
             notificationService.success('删除成功', 'MemoryStream');
         } catch (error: any) {
             notificationService.error('删除失败: ' + (error.message || '未知错误'), 'MemoryStream');
         }
-    }, [viewTab, store.deleteEntity, store.deleteEvents]);
+    }, [viewTab, entities, store.deleteEntity, store.deleteEvents]);
 
     const handleBatchDelete = useCallback(async () => {
         if (checkedIds.size === 0) {return;}
@@ -327,6 +344,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
             if (viewTab === 'entities') {
                 const ids = [...checkedIds];
                 await store.deleteEntities(ids);
+                ids.forEach(id => brainRecallCache.forget(id));
                 setEntities(prev => prev.filter(e => !checkedIds.has(e.id)));
                 setPendingEntityChanges(prev => {
                     const newMap = new Map(prev);
@@ -343,11 +361,16 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
                 });
             }
             setCheckedIds(new Set());
+            if (viewTab === 'entities') {
+                if (selectedId && checkedIds.has(selectedId)) {setSelectedId(null); setViewMode('browse');}
+                const { MacroService } = await import('@/integrations/tavern/prompt/macros');
+                await MacroService.refreshEngramCache();
+            }
             notificationService.success(`成功删除 ${checkedIds.size} 条记录`, 'MemoryStream');
         } catch (error: any) {
             notificationService.error('批量删除失败: ' + (error.message || '未知错误'), 'MemoryStream');
         }
-    }, [checkedIds, viewTab, store.deleteEntities, store.deleteEvents]);
+    }, [checkedIds, selectedId, viewTab, store.deleteEntities, store.deleteEvents]);
 
     const handleSelectDuplicates = useCallback(async () => {
         if (hasChanges) {
@@ -507,7 +530,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
         events, entities, isLoading, isMobile,
         viewMode, viewTab, selectedId, checkedIds,
         searchQuery, debouncedSearchQuery, sortOrder, showActiveOnly, activeIds,
-        entitySortMode, entityGroupMode,
+        entitySortMode, entityGroupMode, entityArchiveFilter,
         hasChanges, isReembedding, pendingChanges, pendingEntityChanges,
         showPreview, previewContent,
         showImportModal, availableDbs, selectedDbToImport,
@@ -526,6 +549,7 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
 
         // Callbacks
         handleSelect, handleCheck, handleCloseEditor, handleTabChange,
+        handleEntityArchiveFilter, handleCheckVisibleEntities,
         handleEventChange, handleEntityChange,
         handleToggleArchive,
         handleToggleEntityLock,

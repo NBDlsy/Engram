@@ -247,7 +247,7 @@ export const EntityConfigPanel: React.FC<EntityConfigPanelProps> = ({ config, on
                                 onChange={(val) => handleArchiveLimitChange(val)}
                             />
                             <p className="text-[10px] text-muted-foreground/60 italic">
-                                * 只有未被锁定的实体会被自动归档。归档后的实体将不再参与实时召回。
+                                * 只有未被锁定的实体会被自动归档。归档保留全部资料，退出常驻详细展示，仍可按需召回；删除请在「记忆编辑 → 实体」中操作。
                             </p>
                         </div>
                     </div>
