@@ -52,11 +52,17 @@ const server = createServer((req, res) => {
         const recall = url.searchParams.has('recall');
         const benchmark = url.searchParams.has('benchmark');
         const featureGuide = url.searchParams.has('guide');
+        const hostDocStyles = featureGuide && url.searchParams.has('host-doc-styles');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
         const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
         const styleFile = url.searchParams.has('legacy') ? 'dist/style.css' : manifest.css;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${base + styleFile}"></head><body>
+        res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="${base + styleFile}">
+            ${hostDocStyles ? `<style>
+                p, li, strong, span { white-space: pre !important; }
+                ul, ol { display: flex !important; flex-wrap: nowrap; }
+                li { line-height: 1 !important; }
+            </style>` : ''}</head><body>
             <div id="host-ui">${delayed ? '' : hostMarkup(nested)}</div>
             <script>
             window.__errors = [];
@@ -217,6 +223,9 @@ try {
         { name: '窄屏类脑默认参数恢复与最终预算开关', query: '?recall=1', recallControls: true, mobile: true },
         { name: '功能指南参数解释与共存推荐', query: '?guide=1', featureGuide: true },
         { name: '窄屏功能指南参数解释与共存推荐', query: '?guide=1', featureGuide: true, mobile: true },
+        { name: '宿主样式下功能指南正文与列表换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, width: 1600 },
+        { name: '中等窗口宿主样式下功能指南换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, width: 1024 },
+        { name: '窄屏宿主样式下功能指南正文与列表换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, mobile: true },
         { name: '第三阶段跨日、兑现及编辑回放', query: '?recall=1&story=1', recall: true, story: true },
         { name: '窄屏第三阶段状态设置与换回复回放', query: '?recall=1&story=1', recall: true, story: true, mobile: true },
         { name: '独立基准测试开关、实测、导出及停止', query: '?benchmark=1', benchmark: true },
@@ -226,7 +235,7 @@ try {
     for (const [index, scenario] of scenarios.entries()) {
         try {
             await call('Emulation.setDeviceMetricsOverride', {
-                width: scenario.mobile ? 390 : 1280, height: scenario.mobile ? 844 : 900,
+                width: scenario.width || (scenario.mobile ? 390 : 1280), height: scenario.mobile ? 844 : 900,
                 deviceScaleFactor: 1, mobile: Boolean(scenario.mobile),
             });
             const run = String(index);
@@ -354,9 +363,30 @@ try {
                     const directory = resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR);
                     mkdirSync(directory, { recursive: true });
                     const screenshot = await call('Page.captureScreenshot', { format: 'png' });
-                    writeFileSync(join(directory, `guide-${scenario.mobile ? 'mobile' : 'desktop'}-${label}.png`), Buffer.from(screenshot.data, 'base64'));
+                    const variant = scenario.query.includes('host-doc-styles') ? `host-${scenario.width || 390}` : 'default';
+                    writeFileSync(join(directory, `guide-${scenario.mobile ? 'mobile' : 'desktop'}-${variant}-${label}.png`), Buffer.from(screenshot.data, 'base64'));
                 };
                 await captureGuide('overview');
+                const textOverflow = await evaluate(`(() => {
+                    const failures = [];
+                    for (const block of document.querySelectorAll('#engram-docs-content p, #engram-docs-content li, #engram-docs-content th, #engram-docs-content td')) {
+                        const bounds = block.getBoundingClientRect();
+                        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+                        let node;
+                        while ((node = walker.nextNode())) {
+                            if (!node.textContent.trim()) {continue;}
+                            const range = document.createRange();
+                            range.selectNodeContents(node);
+                            if (Array.from(range.getClientRects()).some(rect => rect.left < bounds.left - 2 || rect.right > bounds.right + 2 || rect.top < bounds.top - 2 || rect.bottom > bounds.bottom + 2)) {
+                                failures.push({ tag: block.tagName, text: node.textContent.trim().slice(0, 50) });
+                                break;
+                            }
+                        }
+                    }
+                    return failures.slice(0, 8);
+                })()`);
+                assert.deepEqual(textOverflow, [], '正文、列表及表格中的实际文字不得越出各自边界或进入目录');
+                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content ul, #engram-docs-content ol')).every(list => getComputedStyle(list).display === 'block')`), '文档列表应纵向排列，避免与相邻卡片重叠');
                 const navigateGuide = title => evaluate(`Array.from(document.querySelectorAll('nav[aria-label="本页章节"] a')).find(link => link.textContent.trim() === ${JSON.stringify(title)}).click()`);
                 await navigateGuide('类脑召回参数详解');
                 const navigation = await evaluate(`(() => {
@@ -369,6 +399,11 @@ try {
                 assert.ok(navigation.top > 0 && Math.abs(navigation.headingTop - navigation.scrollTop - 24) <= 2, `点击目录应在文档内容区定位到对应章节：${JSON.stringify(navigation)}`);
                 await navigateGuide('召回参数详解与推荐值');
                 await captureGuide('parameters');
+                if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
+                    await evaluate(`(() => { const scroll = document.querySelector('#engram-layout-root main > div');
+                        scroll.scrollTo({ top: scroll.scrollTop - 240, behavior: 'instant' }); })()`);
+                    await captureGuide('before-parameters');
+                }
                 await evaluate(`(() => { const field = document.querySelector('input[placeholder="搜索文档..."]');
                     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '共存');
                     field.dispatchEvent(new Event('input', { bubbles: true })); })()`);
@@ -381,6 +416,14 @@ try {
                 await waitFor(`!!document.querySelector('nav[aria-label="本页章节"] a[href^="#engram-doc-intro-"]')`);
                 assert.equal(await evaluate(`document.querySelector('#engram-layout-root main > div').scrollTop`), 0, '切换文档后应回到顶部');
                 assert.ok(await evaluate(`!document.querySelector('nav[aria-label="本页章节"] a[href^="#engram-doc-features-"]')`), '切换文档后应更新章节目录');
+                await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '云端部署').click()`);
+                await waitFor(`!!document.querySelector('#engram-docs-content pre code')`);
+                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content pre code')).every(code => {
+                    return getComputedStyle(code).whiteSpace === 'pre' && code.textContent.includes(String.fromCharCode(10));
+                })`), '重置正文换行时应保留代码块的原始换行和缩进');
+                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#engram-docs-content pre')).every(pre => {
+                    const rect = pre.getBoundingClientRect(); return rect.left >= -1 && rect.right <= innerWidth + 1;
+                })`), '长代码块应在自身范围内滚动，不得超出页面');
                 assert.deepEqual(await evaluate('window.__errors'), []);
             }
             if (scenario.recallControls) {
