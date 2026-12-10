@@ -35,6 +35,7 @@ export interface STContext {
     getTokenCountAsync?: (text: string) => Promise<number>;
     // 生成控制
     stopGeneration?: () => void;
+    saveChatConditional?: () => Promise<void>;
 
     // 宏系统
     registerMacro?: (key: string, callback: () => string | Promise<string>, description?: string) => void;

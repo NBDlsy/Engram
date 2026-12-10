@@ -4,6 +4,30 @@ import { getSTContext } from '../core/context';
 
 const MODULE = 'TavernChat';
 
+/** 保存当前聊天的消息元数据；异步等待期间切换聊天时不保存到其他聊天。 */
+export async function saveCurrentChat(chatId: string, chat: STMessage[]): Promise<void> {
+    const isCurrent = () => {
+        const context = getSTContext();
+        return context?.chatId === chatId && context.chat === chat;
+    };
+    if (!isCurrent()) {return;}
+    try {
+        const context = getSTContext()!;
+        if (typeof context.saveChatConditional === 'function') {
+            await context.saveChatConditional();
+            return;
+        }
+        // 兼容未在 getContext 暴露保存接口的旧版酒馆，沿用现有动态导入方式。
+        const scriptPath = '/script.js';
+        const scriptModule = await import(/* @vite-ignore */ scriptPath);
+        if (!isCurrent()) {return;}
+        if (typeof scriptModule.saveChat !== 'function') {throw new Error('酒馆聊天保存接口不可用');}
+        await scriptModule.saveChat();
+    } catch (error) {
+        Logger.warn(MODULE, '召回回执未保存到酒馆服务器，本浏览器仍保留本地副本', error);
+    }
+}
+
 /**
  * 隐藏指定范围的消息
  * @param start 起始楼层

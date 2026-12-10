@@ -1,4 +1,5 @@
 import { getCurrentChatId, getSTContext, type STMessage } from '@/integrations/tavern/core/context';
+import { saveCurrentChat } from '@/integrations/tavern/chat/chat';
 import { EventBus, TavernEventType } from '@/integrations/tavern/core/events';
 import { Logger } from '@/core/logger';
 import { SettingsManager } from '@/config/settings';
@@ -33,13 +34,21 @@ interface DisplayRecord extends Omit<StoredRecallDecisionReceipt, 'id'> {
 }
 
 const MAX_RECEIPTS = 100;
+export const RECALL_RECEIPT_EXTRA_KEY = 'engram_recall_receipt';
 
-/** 聊天回执独立保存在本地；恢复时验证消息及其前文，不改写消息正文。 */
+interface ReceiptMetadata {
+    version: 1;
+    chatId: string;
+    receipt: StoredRecallDecisionReceipt | null;
+}
+
+/** 回执随消息 extra 保存到酒馆，本地库作为兼容副本；恢复时校验消息及前文。 */
 export class RecallDecisionDisplay {
     private records = new Map<string, DisplayRecord>();
     private pending?: { chatId: string; text: string; receipt: RecallDecisionReceipt; expires: number };
     private initialized = false;
     private nextId = 0;
+    private lastTimestamp = 0;
     private observer?: MutationObserver;
     private observedChat: Element | null = null;
     private clearVersion = 0;
@@ -47,6 +56,8 @@ export class RecallDecisionDisplay {
     private invalidatedKeys = new Set<string>();
     private restoring = true;
     private signatures?: { chatId: string; inputs: string[]; hashes: string[] };
+    private chatSaves = new Map<STMessage[], string>();
+    private saving?: Promise<void>;
 
     constructor(private readonly storage = new PersistentLogStore<StoredRecallDecisionReceipt>('receipt', MAX_RECEIPTS)) {
         const version = this.clearVersion;
@@ -55,6 +66,7 @@ export class RecallDecisionDisplay {
             if (version !== this.clearVersion) {return;}
             const restored = new Map<string, DisplayRecord>();
             for (const entry of saved.reverse()) {
+                this.lastTimestamp = Math.max(this.lastTimestamp, entry.timestamp);
                 if (this.records.has(entry.id)) {continue;}
                 const invalidated = this.invalidatedFrom.get(entry.chatId);
                 if (this.invalidatedKeys.has(entry.id) || (invalidated !== undefined && entry.messageIndex >= invalidated)) {
@@ -234,8 +246,10 @@ export class RecallDecisionDisplay {
         if (getCurrentChatId() !== chatId || !message.is_user || !chat || index < 0) {return;}
         const signature = this.messageSignatures(chatId, chat)[index];
         const key = receiptKey(chatId, index, signature);
+        this.lastTimestamp = Math.max(Date.now(), this.lastTimestamp + 1);
         const saved: StoredRecallDecisionReceipt = { ...receipt, id: key, chatId, text: message.mes,
-            messageIndex: index, signature, timestamp: Date.now() };
+            messageIndex: index, signature, timestamp: this.lastTimestamp };
+        this.setMessageReceipt(message, chatId, saved);
         this.records.delete(key);
         this.records.set(key, { ...saved, key, id: ++this.nextId });
         this.trimRecords();
@@ -260,6 +274,7 @@ export class RecallDecisionDisplay {
             if (this.restoring) {this.invalidatedKeys.add(key);}
             this.records.delete(key);
             void this.storage.remove(key);
+            this.setMessageReceipt(message, chatId, null);
         }
         this.pending = undefined;
         this.render();
@@ -273,7 +288,80 @@ export class RecallDecisionDisplay {
         this.signatures = undefined;
         this.pending = undefined;
         void this.storage.clear();
+        const context = getSTContext();
+        if (context?.chatId) {
+            for (const message of context.chat) {
+                const metadata = message.extra?.[RECALL_RECEIPT_EXTRA_KEY] as ReceiptMetadata | undefined;
+                if (metadata?.version === 1 && metadata.chatId === context.chatId && metadata.receipt !== null) {
+                    this.setMessageReceipt(message, context.chatId, null);
+                }
+            }
+        }
         this.removeDisplays();
+    }
+
+    private setMessageReceipt(message: STMessage, chatId: string, receipt: StoredRecallDecisionReceipt | null): void {
+        const context = getSTContext();
+        if (context?.chatId !== chatId || !context.chat.includes(message)) {return;}
+        // 空回执标记防止其他设备的旧本地副本在清除、编辑或重试后复活。
+        message.extra = { ...message.extra, [RECALL_RECEIPT_EXTRA_KEY]: { version: 1, chatId, receipt } satisfies ReceiptMetadata };
+        this.chatSaves.set(context.chat, chatId);
+        if (this.saving) {return;}
+        this.saving = Promise.resolve().then(async () => {
+            while (this.chatSaves.size) {
+                const [chat, id] = this.chatSaves.entries().next().value!;
+                this.chatSaves.delete(chat);
+                await saveCurrentChat(id, chat);
+            }
+        }).finally(() => {this.saving = undefined;});
+    }
+
+    private restoreChatReceipts(chatId: string, chat: STMessage[], signatures: string[]): void {
+        const valid: StoredRecallDecisionReceipt[] = [];
+        for (const [index, message] of chat.entries()) {
+            if (!message.is_user) {continue;}
+            const key = receiptKey(chatId, index, signatures[index]);
+            const local = this.records.get(key);
+            const value = message.extra?.[RECALL_RECEIPT_EXTRA_KEY];
+            let saved: StoredRecallDecisionReceipt;
+            if (value !== undefined) {
+                const metadata = value as ReceiptMetadata | null;
+                // 其他聊天或未来版本的字段不改写，也不以本地旧记录覆盖。
+                if (metadata?.version !== 1 || metadata.chatId !== chatId) {continue;}
+                if (!isStoredReceipt(metadata.receipt) || metadata.receipt.id !== key
+                    || metadata.receipt.text !== message.mes) {
+                    if (local) {this.records.delete(key); void this.storage.remove(key);}
+                    if (metadata.receipt !== null) {this.setMessageReceipt(message, chatId, null);}
+                    continue;
+                }
+                saved = metadata.receipt;
+            } else {
+                if (!local) {continue;}
+                // 仅迁移当前聊天中通过消息与前文校验的旧浏览器回执。
+                saved = { id: key, chatId, messageIndex: index, signature: local.signature, text: local.text,
+                    timestamp: local.timestamp, decision: local.decision, status: local.status, events: local.events, detail: local.detail };
+                this.setMessageReceipt(message, chatId, saved);
+            }
+            this.lastTimestamp = Math.max(this.lastTimestamp, saved.timestamp);
+            valid.push(saved);
+        }
+        valid.sort((a, b) => b.timestamp - a.timestamp || b.messageIndex - a.messageIndex);
+        // 先确定保留范围，再写本地库，避免刚恢复的旧条目挤掉最新条目。
+        for (const saved of valid.slice(0, MAX_RECEIPTS).reverse()) {
+            const local = this.records.get(saved.id);
+            if (!local || local.timestamp !== saved.timestamp || local.decision !== saved.decision
+                || local.status !== saved.status || local.events !== saved.events || local.detail !== saved.detail) {
+                this.records.delete(saved.id);
+                this.records.set(saved.id, { ...saved, key: saved.id, id: ++this.nextId });
+                void this.storage.save(saved, true);
+            }
+        }
+        for (const saved of valid.slice(MAX_RECEIPTS)) {
+            this.records.delete(saved.id);
+            void this.storage.remove(saved.id);
+            this.setMessageReceipt(chat[saved.messageIndex], chatId, null);
+        }
+        this.trimRecords();
     }
 
     private trimRecords(): void {
@@ -290,6 +378,15 @@ export class RecallDecisionDisplay {
             if (record.chatId === chatId && record.messageIndex >= index) {
                 this.records.delete(key);
                 void this.storage.remove(key);
+            }
+        }
+        const chat = getSTContext()?.chat;
+        if (chat) {
+            for (const message of chat.slice(index)) {
+                const metadata = message.extra?.[RECALL_RECEIPT_EXTRA_KEY] as ReceiptMetadata | undefined;
+                if (metadata?.version === 1 && metadata.chatId === chatId && metadata.receipt !== null) {
+                    this.setMessageReceipt(message, chatId, null);
+                }
             }
         }
     }
@@ -402,6 +499,7 @@ export class RecallDecisionDisplay {
                 void this.storage.remove(key);
             }
         }
+        this.restoreChatReceipts(chatId, context.chat, signatures);
 
         const pending = this.pending;
         if (pending && (pending.chatId !== chatId || pending.expires < Date.now())) {this.pending = undefined;}

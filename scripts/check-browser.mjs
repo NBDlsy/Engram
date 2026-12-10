@@ -87,10 +87,14 @@ const server = createServer((req, res) => {
             const context = {
                 chat: ${decisionDisplay ? "[{ name: 'User', is_user: true, mes: '本轮用户问题' }]" : '[]'}, characters: [], characterId: null, chatId: ${decisionDisplay ? JSON.stringify('browser-decision-' + url.searchParams.get('run')) : sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : recall ? JSON.stringify('browser-recall-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
                 extensionSettings: ${logHistory ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:model', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(brainState ? { brainRecall: { enabled: true, workingLimit: 10, shortTermLimit: 35, eventWorkingLimit: 8, entityWorkingLimit: 2, reinforceFactor: 0.2, decayRate: 0.08, evictionThreshold: 0.25, contextSwitchThreshold: 0.4, gateThreshold: 0.6, maxDamping: 0.1, sigmoidTemperature: 0.15, boredomThreshold: 5, boredomPenalty: 0.1, mmrThreshold: 0.85, newcomerBoost: 0.2 } } : {}), ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
-                getRequestHeaders(){return {'Content-Type': 'application/json'};}
+                getRequestHeaders(){return {'Content-Type': 'application/json'};},
+                async saveChatConditional(){
+                    window.__savedReceiptChat = JSON.parse(JSON.stringify(this.chat));
+                    window.__chatSaveCalls = (window.__chatSaveCalls || 0) + 1;
+                }
             };
             ${receiptHistory || brainState ? `
-                // 模拟酒馆刷新后重新读取已保存消息，回执本身由生产 IndexedDB 恢复。
+                // 模拟酒馆重新加载服务器消息，回执可直接从消息附加数据恢复。
                 const snapshot = JSON.parse(sessionStorage.getItem('engram-receipt-fixture-' + window.__browserRun) || 'null');
                 if (snapshot) {
                     context.chatId = snapshot.chatId;
@@ -657,6 +661,8 @@ try {
                     const saved = await readReceipts();
                     assert.equal(saved.length, 1, '真实召回结束后应保存回执');
                     assert.equal(saved[0].status, 'applied');
+                    await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.status === 'applied'`);
+                    assert.equal(await evaluate(`window.__savedReceiptChat[0].mes`), '请回忆钟楼里的约定', '服务器消息正文不混入召回原文');
                     const reloadReceipt = async () => {
                         await evaluate(`(() => {
                             const context = window.SillyTavern.getContext();
@@ -763,9 +769,23 @@ try {
                             return rect.left >= -1 && rect.right <= innerWidth + 1;
                         })()`), '较窄屏幕自动收窄，不能横向溢出');
                     }
+                    // 清除本地回执表后重新加载服务器聊天，模拟换用没有本地副本的设备。
+                    await evaluate(`window.SillyTavern.getContext().chat = JSON.parse(JSON.stringify(window.__savedReceiptChat))`);
+                    await evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('EngramLogs');
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const db = request.result;
+                            const transaction = db.transaction('receipt', 'readwrite');
+                            transaction.objectStore('receipt').clear();
+                            transaction.oncomplete = () => {db.close(); resolve();};
+                            transaction.onerror = () => {db.close(); reject(transaction.error);};
+                        };
+                    })`);
+                    assert.deepEqual(await readReceipts(), [], '换设备前模拟空的本地回执库');
                     await reloadReceipt();
                     await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
-                    assert.equal(await evaluate('window.__decisionCalls'), 0, '刷新恢复不能重新调用模型');
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '没有本地副本时从聊天恢复不能重新调用模型');
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 1 条事件');
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录');
                     assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`));

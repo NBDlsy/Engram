@@ -2,7 +2,8 @@ import Dexie from 'dexie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingsManager } from '@/config/settings';
 import { LOG_DATABASE_NAME, PersistentLogStore } from '@/core/logger/PersistentLogStore';
-import { RecallDecisionDisplay, type RecallDecisionReceipt, type StoredRecallDecisionReceipt } from '@/ui/services/RecallDecisionDisplay';
+import { RecallDecisionDisplay, RECALL_RECEIPT_EXTRA_KEY, type RecallDecisionReceipt, type StoredRecallDecisionReceipt } from '@/ui/services/RecallDecisionDisplay';
+import { saveCurrentChat } from '@/integrations/tavern/chat/chat';
 
 const db = new Dexie(LOG_DATABASE_NAME);
 db.version(1).stores({ recall: '++key, &id', model: '++key, &id' });
@@ -11,6 +12,7 @@ db.version(3).stores({ brain: '++key, &id' });
 const stores: PersistentLogStore<StoredRecallDecisionReceipt>[] = [];
 let context: any;
 let enabled: boolean;
+let serverChat: any[];
 
 const receipt = (decision = '<recall_decision>{"recalls":[]}</recall_decision>'): RecallDecisionReceipt => ({
     decision, status: 'applied', events: 0, detail: '有效空决策',
@@ -35,7 +37,9 @@ beforeEach(async () => {
     await db.table('receipt').clear();
     stores.length = 0;
     enabled = true;
-    context = { chatId: 'receipt-A', chat: [user('钟楼的约定')] };
+    serverChat = [];
+    context = { chatId: 'receipt-A', chat: [user('钟楼的约定')],
+        saveChatConditional: vi.fn(async () => {serverChat = structuredClone(context.chat);}) };
     vi.mocked(window.SillyTavern.getContext).mockReturnValue(context);
     vi.spyOn(SettingsManager, 'get').mockImplementation(() => ({ recallConfig: { showRecallReceipt: enabled } }) as any);
 });
@@ -46,14 +50,17 @@ afterEach(async () => {
 });
 
 describe('聊天召回回执持久化', () => {
-    it('刷新后恢复完整回执，新消息对象仍绑定同一记录，正文与 extra 保持不变', async () => {
+    it('刷新后恢复完整回执，新消息对象仍绑定同一记录，正文与其他 extra 字段保持不变', async () => {
         const display = new RecallDecisionDisplay(store());
+        context.chat[0].extra = { image: 'existing.png', otherPlugin: { value: 42 } };
         const original = structuredClone(context.chat[0]);
         display.record(context.chatId, context.chat[0], receipt());
         await settle();
         const saved = (await db.table('receipt').toArray())[0].value;
         expect(saved).toMatchObject({ chatId: 'receipt-A', text: '钟楼的约定', messageIndex: 0, ...receipt() });
-        expect(context.chat[0]).toEqual(original);
+        expect(context.chat[0]).toMatchObject(original);
+        expect(context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY]).toEqual({ version: 1, chatId: context.chatId, receipt: saved });
+        expect(serverChat[0]).toEqual(context.chat[0]);
         context.chat = structuredClone(context.chat);
         const restored = new RecallDecisionDisplay(store());
         await settle();
@@ -65,6 +72,129 @@ describe('聊天召回回执持久化', () => {
         expect(rows).toHaveLength(1);
         expect(rows[0].value.id).toBe(saved.id);
         expect(rows[0].value.events).toBe(1);
+    });
+
+    it('另一设备没有本地回执库，仅加载服务器聊天即可恢复完整面板数据', async () => {
+        const desktop = new RecallDecisionDisplay(store());
+        desktop.record(context.chatId, context.chat[0], receipt('电脑生成的完整回执'));
+        await settle();
+        const serverSnapshot = structuredClone(serverChat);
+        await db.table('receipt').clear();
+        context.chat = serverSnapshot;
+        context.saveChatConditional.mockClear();
+        const mobile = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(mobile)).toHaveLength(1);
+        expect(memory(mobile)[0]).toMatchObject(receipt('电脑生成的完整回执'));
+        expect(context.saveChatConditional).not.toHaveBeenCalled();
+        expect(await db.table('receipt').count()).toBe(1);
+
+        mobile.record(context.chatId, context.chat[0], receipt('手机更新的完整回执'));
+        await settle();
+        context.chat = structuredClone(serverChat);
+        desktop.render();
+        await settle();
+        expect(memory(desktop)[0]).toMatchObject(receipt('手机更新的完整回执'));
+    });
+
+    it('旧版本只有 IndexedDB 的有效回执自动迁入当前聊天，已迁移的数据不重复保存', async () => {
+        const seed = new RecallDecisionDisplay(store());
+        seed.record(context.chatId, context.chat[0], receipt('旧版回执'));
+        await settle();
+        delete context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY];
+        context.saveChatConditional.mockClear();
+        const upgraded = new RecallDecisionDisplay(store());
+        await settle();
+        expect(serverChat[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt.decision).toBe('旧版回执');
+        expect(context.saveChatConditional).toHaveBeenCalledTimes(1);
+        upgraded.render();
+        await settle();
+        expect(context.saveChatConditional).toHaveBeenCalledTimes(1);
+    });
+
+    it('服务器回执及清除标记优先于其他设备较新的本地旧副本', async () => {
+        const desktop = new RecallDecisionDisplay(store());
+        desktop.record(context.chatId, context.chat[0], receipt('本地旧结果'));
+        await settle();
+        const saved = context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt;
+        saved.decision = '服务器最新结果';
+        saved.timestamp -= 100;
+        const restored = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(restored)[0].decision).toBe('服务器最新结果');
+        expect((await db.table('receipt').toArray())[0].value.decision).toBe('服务器最新结果');
+
+        context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt = null;
+        restored.render();
+        await settle();
+        expect(memory(restored)).toHaveLength(0);
+        expect(await db.table('receipt').count()).toBe(0);
+        desktop.render();
+        await settle();
+        expect(memory(desktop)).toHaveLength(0);
+    });
+
+    it('批量迁移合并保存，保存中产生的新回执继续提交，排队后切换聊天不会串写', async () => {
+        const display = new RecallDecisionDisplay(store());
+        await settle();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => {release = resolve;});
+        context.saveChatConditional.mockImplementationOnce(async () => {await gate;});
+        display.record(context.chatId, context.chat[0], receipt('first'));
+        await Promise.resolve();
+        context.chat.push(user('第二个问题'));
+        display.record(context.chatId, context.chat[1], receipt('second'));
+        release();
+        await (display as any).saving;
+        expect(context.saveChatConditional).toHaveBeenCalledTimes(2);
+        expect(serverChat.map(message => message.extra[RECALL_RECEIPT_EXTRA_KEY].receipt.decision)).toEqual(['first', 'second']);
+
+        context.saveChatConditional.mockClear();
+        display.record(context.chatId, context.chat[1], receipt('pending-save'));
+        context.chatId = 'receipt-B';
+        context.chat = [user('其他聊天')];
+        await (display as any).saving;
+        expect(context.saveChatConditional).not.toHaveBeenCalled();
+    });
+
+    it('服务器保存失败仍可查看和恢复本地副本，既有接口不保存已离开的聊天', async () => {
+        context.saveChatConditional.mockRejectedValue(new Error('offline'));
+        const display = new RecallDecisionDisplay(store());
+        display.record(context.chatId, context.chat[0], receipt('offline-receipt'));
+        await settle();
+        expect(memory(display)[0].decision).toBe('offline-receipt');
+        expect(await db.table('receipt').count()).toBe(1);
+        const oldChat = context.chat;
+        context.chat = structuredClone(oldChat);
+        context.saveChatConditional.mockClear();
+        await saveCurrentChat(context.chatId, oldChat);
+        expect(context.saveChatConditional).not.toHaveBeenCalled();
+    });
+
+    it('服务器附加数据绑定消息与前文，其他聊天及未知版本字段不会被改写', async () => {
+        const seed = new RecallDecisionDisplay(store());
+        seed.record(context.chatId, context.chat[0], receipt('server-first'));
+        context.chat.push(user('后续问题'));
+        seed.record(context.chatId, context.chat[1], receipt('server-second'));
+        await settle();
+        const metadata = structuredClone(context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY]);
+        context.chatId = 'receipt-B';
+        const other = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(other).filter(entry => entry.chatId === 'receipt-B')).toHaveLength(0);
+        expect(context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY]).toEqual(metadata);
+        context.chatId = 'receipt-A';
+        context.chat[0].mes = '变更后的前文';
+        await db.table('receipt').clear();
+        const invalid = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(invalid)).toHaveLength(0);
+        expect(context.chat.every((message: any) => message.extra[RECALL_RECEIPT_EXTRA_KEY].receipt === null)).toBe(true);
+
+        context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY] = { version: 2, future: '保留未来字段' };
+        invalid.render();
+        await settle();
+        expect(context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY]).toEqual({ version: 2, future: '保留未来字段' });
     });
 
     it('同样文本的不同楼层、聊天及前文得到不同绑定，不依赖消息对象地址', async () => {
@@ -98,6 +228,7 @@ describe('聊天召回回执持久化', () => {
         await settle();
         expect(memory(display)).toHaveLength(100);
         expect(await db.table('receipt').count()).toBe(100);
+        expect(context.chat.filter((message: any) => message.extra[RECALL_RECEIPT_EXTRA_KEY]?.receipt)).toHaveLength(100);
         display.record(context.chatId, context.chat[5], receipt('updated-old'));
         await settle();
         const restored = new RecallDecisionDisplay(store());
