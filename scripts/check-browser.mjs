@@ -671,6 +671,12 @@ try {
                         await assertEntrances();
                     };
                     if (scenario.receiptWidth) {
+                        // 模拟未更新的固定宽度样式及宿主样式，仍应支持用户调整。
+                        await evaluate(`(() => {
+                            const style = document.createElement('style');
+                            style.textContent = '#chat .engram-recall-decision { width: min(100%, 520px) !important; min-width: 520px !important; max-width: 520px !important; }';
+                            document.head.append(style);
+                        })()`);
                         await evaluate(`(() => {
                             window.__receiptWidthEvents = [];
                             const handle = document.querySelector('.engram-recall-resize-handle');
@@ -719,6 +725,27 @@ try {
                         await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
                         await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '召回配置').click()`);
                         await waitFor(`!!document.querySelector('[data-testid="recall-receipt-width-setting"] input')`);
+                        assert.equal(await evaluate(`document.querySelector('[data-testid="recall-receipt-width-setting"] input').value`), '520', '配置界面必须显示双击恢复后的最新宽度');
+                        await evaluate(`document.querySelector('[data-testid="recall-receipt-width-setting"]').scrollIntoView({ block: 'center' })`);
+                        assert.ok(await evaluate(`(() => {
+                            const field = document.querySelector('[data-testid="recall-receipt-width-setting"]');
+                            const input = field.querySelector('input');
+                            const rect = input.getBoundingClientRect();
+                            return field.textContent.includes('召回面板宽度') && getComputedStyle(field).display !== 'none'
+                                && getComputedStyle(input).visibility === 'visible' && rect.width > 0 && rect.height > 0;
+                        })()`), '宽度设置的标签和输入框必须实际可见');
+                        if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
+                            mkdirSync(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), { recursive: true });
+                            const screenshot = await call('Page.captureScreenshot', { format: 'png' });
+                            writeFileSync(join(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), `width-setting-${scenario.mobile ? 'mobile' : 'desktop'}.png`), Buffer.from(screenshot.data, 'base64'));
+                        }
+                        await evaluate(`(() => {
+                            const input = document.querySelector('[data-testid="recall-receipt-width-setting"] input');
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '300');
+                            input.dispatchEvent(new Event('input', { bubbles: true }));
+                        })()`);
+                        await waitFor(`Math.abs(document.querySelector('[data-testid="agentic-recall-receipt"]').getBoundingClientRect().width - 300) <= 1`);
+                        await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth === 300`);
                         await evaluate(`(() => {
                             const input = document.querySelector('[data-testid="recall-receipt-width-setting"] input');
                             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '700');

@@ -4,6 +4,7 @@ import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECE
 import { DEFAULT_BRAIN_RECALL_CONFIG } from '@/config/types/defaults';
 import { Switch } from '@/ui/components/core/Switch';
 import { NumberField } from '@/ui/components/form/FormComponents';
+import { recallDecisionDisplay } from '@/ui/services/RecallDecisionDisplay';
 import { AlertTriangle, BrainCircuit, Database, Layers, Network, RotateCcw, Search, Sliders, Sparkles, Zap } from 'lucide-react';
 import React from 'react';
 
@@ -59,11 +60,18 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                         onChange={showRecallReceipt => updateConfig({ showRecallReceipt })} />
                 </div>
                 <div className="mt-4 pt-3 border-t border-border/30" data-testid="recall-receipt-width-setting"
-                    onBlur={() => updateConfig({ recallReceiptWidth: normalizeRecallReceiptWidth(config.recallReceiptWidth) })}>
+                    onBlur={() => {
+                        const width = normalizeRecallReceiptWidth(config.recallReceiptWidth);
+                        updateConfig({ recallReceiptWidth: width });
+                        recallDecisionDisplay.previewWidth(width);
+                    }}>
                     <NumberField label="召回面板宽度" suffix="px"
                         min={MIN_RECALL_RECEIPT_WIDTH} max={MAX_RECALL_RECEIPT_WIDTH} step={10}
                         value={Number.isFinite(config.recallReceiptWidth) ? config.recallReceiptWidth! : DEFAULT_RECALL_RECEIPT_WIDTH}
-                        onChange={recallReceiptWidth => updateConfig({ recallReceiptWidth })}
+                        onChange={recallReceiptWidth => {
+                            updateConfig({ recallReceiptWidth });
+                            recallDecisionDisplay.previewWidth(recallReceiptWidth);
+                        }}
                         description="默认 520px。也可直接拖动聊天卡片右边缘，松开后自动保存；超出消息区域时自动收窄。" />
                 </div>
             </div>

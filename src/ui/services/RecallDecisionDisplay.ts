@@ -124,11 +124,24 @@ export class RecallDecisionDisplay {
         return normalizeRecallReceiptWidth(SettingsManager.get('apiSettings')?.recallConfig?.recallReceiptWidth);
     }
 
+    /** 输入配置时立即预览；持久化仍由配置界面的防抖保存负责。 */
+    previewWidth(width: number): void {
+        this.applyWidth(normalizeRecallReceiptWidth(width));
+    }
+
+    private setReceiptWidth(receipt: HTMLElement, width: number): void {
+        receipt.style.setProperty('--engram-recall-width', `${width}px`);
+        // 组件自身的尺寸用行内样式应用，避免旧样式或宿主固定宽度阻止调整。
+        receipt.style.setProperty('width', `min(100%, ${width}px)`, 'important');
+        receipt.style.setProperty('max-width', '100%', 'important');
+        receipt.style.setProperty('min-width', '0', 'important');
+        receipt.style.setProperty('box-sizing', 'border-box', 'important');
+        receipt.querySelector('.engram-recall-resize-handle')?.setAttribute('aria-valuenow', String(Math.round(width)));
+    }
+
     private applyWidth(width: number): void {
         for (const element of document.querySelectorAll?.('#chat .engram-recall-decision') || []) {
-            const receipt = element as HTMLElement;
-            receipt.style.setProperty('--engram-recall-width', `${width}px`);
-            receipt.querySelector('.engram-recall-resize-handle')?.setAttribute('aria-valuenow', String(Math.round(width)));
+            this.setReceiptWidth(element as HTMLElement, width);
         }
     }
 
@@ -142,7 +155,7 @@ export class RecallDecisionDisplay {
     }
 
     private addWidthControl(receipt: HTMLElement): void {
-        receipt.style.setProperty('--engram-recall-width', `${this.getWidth()}px`);
+        this.setReceiptWidth(receipt, this.getWidth());
         const handle = document.createElement('div');
         handle.className = 'engram-recall-resize-handle';
         handle.tabIndex = 0;

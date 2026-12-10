@@ -10,13 +10,16 @@ import {
     getDefaultAPISettings,
 } from '@/config/types/defaults';
 import type { EntityExtractConfig } from '@/config/types/memory';
+import { normalizeRecallReceiptWidth } from '@/config/types/rag';
 import { create } from 'zustand';
 
 // 采用 debounce，防止高频 UI 调整（如滑块）导致的存取风暴
 let saveTimeout: NodeJS.Timeout | null = null;
-const debouncedSave = (state: ConfigState) => {
+const debouncedSave = () => {
     if (saveTimeout) {clearTimeout(saveTimeout);}
     saveTimeout = setTimeout(() => {
+        // 等待期间聊天拖动也可能更新宽度，保存执行时再读取最新状态。
+        const state = useConfigStore.getState();
         const currentSettings = SettingsManager.getSettings();
         
         // 我们需要把原本在 apiSettings 中的对象再装配进去
@@ -92,7 +95,7 @@ const defaults = getDefaultAPISettings();
 const globalSettings = SettingsManager.getSettings();
 const savedContext: any = globalSettings.apiSettings || {};
 
-export const useConfigStore = create<ConfigState>((set, get) => ({
+export const useConfigStore = create<ConfigState>((set) => ({
     // Init from SettingsManager
     addCustomMacro: () => set((state) => {
         const newMacro: CustomMacro = {
@@ -123,8 +126,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     rerankConfig: savedContext.rerankConfig || defaults.rerankConfig!,
 
     saveConfig: () => {
-        const state = get();
-        debouncedSave(state);
+        debouncedSave();
         set({ hasChanges: false });
     },
 
@@ -163,7 +165,24 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
 }));
 
 // Setup auto-persistence via subscription
-useConfigStore.subscribe((state) => {
-    // We can directly call debouncedSave when state changes
-    debouncedSave(state);
+let syncingReceiptWidth = false;
+useConfigStore.subscribe(() => {
+    if (!syncingReceiptWidth) {debouncedSave();}
+});
+
+// 聊天中的拖动直接保存到 SettingsManager；只同步宽度，保留界面其他未保存的编辑。
+let observedReceiptWidth = normalizeRecallReceiptWidth(SettingsManager.get('apiSettings')?.recallConfig?.recallReceiptWidth);
+SettingsManager.subscribe(() => {
+    const width = normalizeRecallReceiptWidth(SettingsManager.get('apiSettings')?.recallConfig?.recallReceiptWidth);
+    // 无关设置的通知不能覆盖用户仍在输入的宽度。
+    if (width === observedReceiptWidth) {return;}
+    observedReceiptWidth = width;
+    const state = useConfigStore.getState();
+    if (normalizeRecallReceiptWidth(state.recallConfig.recallReceiptWidth) === width) {return;}
+    syncingReceiptWidth = true;
+    try {
+        useConfigStore.setState({ recallConfig: { ...state.recallConfig, recallReceiptWidth: width } });
+    } finally {
+        syncingReceiptWidth = false;
+    }
 });
