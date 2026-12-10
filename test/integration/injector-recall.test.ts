@@ -391,6 +391,19 @@ it('有效空决策也显示已应用回执，不误报未处理', async () => {
     expect(retriever.search).not.toHaveBeenCalled();
 });
 
+it('关闭回执展示不影响有效 Agentic 决策的执行和注入', async () => {
+    enableAgentic([]);
+    context.extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt = false;
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+        rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: true });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(retriever.agenticSearch).toHaveBeenCalledWith([], { query: 'Alice' });
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
+    expect(retriever.search).not.toHaveBeenCalled();
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
 it.each(['edit', 'chat', 'cancel'])('过期预处理结果不能展示为当前消息回执（%s）', async change => {
     enableAgentic([]);
     const controller = new AbortController();

@@ -322,8 +322,7 @@ export class MacroService {
                     : store.getEventSummaries(effectiveRecalledIds),
                 store.getArchivedEventSummaries(),
                 store.getEntityStates(effectiveEntityIds),
-                store.getAgenticIndex({ query: this.cachedUserInput, state: story.state,
-                    ...(SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG ? {} : { config: { mode: 'full' as const } }) }),
+                store.getAgenticIndex({ query: this.cachedUserInput, state: story.state }),
                 story.state.staleEventIds?.length ? store.getPureActiveEvents(story.state.staleEventIds) : store.getPureActiveEvents(),
             ]);
             if (!isCurrent()) {return;}

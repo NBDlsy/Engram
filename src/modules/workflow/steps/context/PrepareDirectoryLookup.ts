@@ -9,6 +9,7 @@ export class PrepareDirectoryLookup implements IStep {
     async execute(context: JobContext): Promise<void> {
         const raw = context.extractedTags?.recall_decision;
         if (!raw || context.input?.agenticDirectoryTruncated !== true
+            || context.metadata.directoryLookupSupported !== true
             || SettingsManager.get('apiSettings')?.recallConfig?.agenticIndex?.allowLookup === false) {return;}
         const parsed = RobustJsonParser.parse(raw);
         if (typeof parsed?.lookup === 'string' && parsed.lookup.trim().length >= 2 && parsed.lookup.trim().length <= 200

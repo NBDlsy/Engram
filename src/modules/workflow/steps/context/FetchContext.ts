@@ -65,12 +65,11 @@ export class FetchContext implements IStep {
             const recallConfig = SettingsManager.get('apiSettings')?.recallConfig;
             const db = story.state.chatId ? tryGetDbForChat(story.state.chatId) : null;
             if (db && recallConfig?.useAgenticRAG) {
-                const template = context.config.templateId ? SettingsManager.getPromptTemplateById(context.config.templateId) : undefined;
-                const supportsLookup = template?.systemPrompt.includes('<lookup_rules>') === true;
                 const { corpus } = await recallCorpusCache.read(db);
                 const directory = await buildAgenticDirectory(corpus.events, {
                     query: context.input.directoryQuery || context.input.text, state: story.state,
-                    config: supportsLookup ? recallConfig.agenticIndex : { ...recallConfig.agenticIndex, mode: 'full' }, cacheKey: corpus.contentSignature });
+                    // 目录预算只由配置决定；实际模板在 BuildPrompt 中确定补查能力。
+                    config: { ...recallConfig.agenticIndex, allowLookup: false }, cacheKey: corpus.contentSignature });
                 context.input.engramIndex = directory.text;
                 context.input.agenticDirectoryTruncated = directory.truncated;
                 context.input.engramActiveEvents = MacroService.getActiveEvents();

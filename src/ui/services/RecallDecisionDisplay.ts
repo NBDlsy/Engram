@@ -1,6 +1,7 @@
 import { getCurrentChatId, getSTContext, type STMessage } from '@/integrations/tavern/core/context';
 import { EventBus, TavernEventType } from '@/integrations/tavern/core/events';
 import { Logger } from '@/core/logger';
+import { SettingsManager } from '@/config/settings';
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
@@ -50,10 +51,23 @@ class RecallDecisionDisplay {
             this.removeDisplays();
             this.render();
         });
+        let enabled = this.isEnabled();
+        SettingsManager.subscribe(() => {
+            const next = this.isEnabled();
+            if (next !== enabled) {
+                enabled = next;
+                this.render();
+            }
+        });
         this.render();
     }
 
+    private isEnabled(): boolean {
+        return SettingsManager.get('apiSettings')?.recallConfig?.showRecallReceipt !== false;
+    }
+
     record(chatId: string, message: STMessage, receipt: RecallDecisionReceipt): void {
+        if (!this.isEnabled()) {this.render(); return;}
         if (getCurrentChatId() !== chatId || !message.is_user || !getSTContext()?.chat.includes(message)) {return;}
         this.records.delete(message);
         this.records.set(message, { ...receipt, id: ++this.nextId, chatId, text: message.mes });
@@ -63,6 +77,7 @@ class RecallDecisionDisplay {
     }
 
     recordPending(chatId: string, text: string, receipt: RecallDecisionReceipt): void {
+        if (!this.isEnabled()) {this.pending = undefined; return;}
         if (getCurrentChatId() !== chatId) {return;}
         this.pending = { chatId, text, receipt, expires: Date.now() + 60_000 };
         this.render();
@@ -141,6 +156,13 @@ class RecallDecisionDisplay {
     }
 
     render(): void {
+        if (!this.isEnabled()) {
+            this.pending = undefined;
+            this.observer?.disconnect();
+            this.observedChat = null;
+            this.removeDisplays();
+            return;
+        }
         const context = getSTContext();
         const chatId = getCurrentChatId();
         const chatElement = document.querySelector('#chat');

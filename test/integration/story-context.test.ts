@@ -18,6 +18,9 @@ import { useMemoryStore } from '@/state/memoryStore';
 import { preprocessor } from '@/modules/preprocessing';
 import { WorkflowEngine } from '@/modules/workflow/core/WorkflowEngine';
 import { PrepareDirectoryLookup } from '@/modules/workflow/steps/context/PrepareDirectoryLookup';
+import { FetchContext } from '@/modules/workflow/steps/context/FetchContext';
+import { BuildPrompt } from '@/modules/workflow/steps/context/BuildPrompt';
+import { getBuiltInPromptTemplates } from '@/config/types/defaults';
 import type { JobContext } from '@/modules/workflow/core/JobContext';
 import { notificationService } from '@/ui/services/NotificationService';
 import { syncService } from '@/data/sync/SyncService';
@@ -375,11 +378,31 @@ describe('有界 Agentic 目录和显式补查', () => {
         await buildAgenticDirectory(all, { ...options, config: { maxRecords: 20, maxTokens: 300 } });
         expect(tavern.getTokenCountAsync.mock.calls.length).toBeGreaterThan(count);
     });
-    it('关闭 Agentic 的普通宏刷新使用完整目录，不请求目录计数', async () => {
+    it('关闭 Agentic 的普通宏刷新仍遵守目录预算', async () => {
         tavern.getTokenCountAsync = vi.fn(async () => 30);
         await getDbForChat(chatId).events.bulkPut(Array.from({ length: 250 }, (_, i) => event('evt-' + i)));
+        const read = useMemoryStore.getState().getAgenticIndex;
+        let index = '';
+        vi.spyOn(useMemoryStore.getState(), 'getAgenticIndex').mockImplementation(async options => {
+            index = await read(options); return index;
+        });
+        await MacroService.refreshEngramCache();
+        expect(tavern.getTokenCountAsync).toHaveBeenCalled();
+        expect((index.match(/<record /g) || []).length).toBeLessThanOrEqual(200);
+        expect(index).toContain('truncated="true"');
+    });
+    it('普通宏只有显式完整模式才保留全部目录', async () => {
+        tavern.getTokenCountAsync = vi.fn(async () => 30);
+        tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { mode: 'full', maxRecords: 1, maxTokens: 1 };
+        await getDbForChat(chatId).events.bulkPut(Array.from({ length: 6 }, (_, i) => event('evt-' + i)));
+        const read = useMemoryStore.getState().getAgenticIndex;
+        let index = '';
+        vi.spyOn(useMemoryStore.getState(), 'getAgenticIndex').mockImplementation(async options => {
+            index = await read(options); return index;
+        });
         await MacroService.refreshEngramCache();
         expect(tavern.getTokenCountAsync).not.toHaveBeenCalled();
+        expect((index.match(/<record /g) || []).length).toBe(6);
     });
     it('来源已改变的事件不进入目录，有效空决定没有补查请求', async () => {
         const state = deriveStoryState(chatId, [], []); state.staleEventIds = ['bad'];
@@ -392,11 +415,19 @@ describe('有界 Agentic 目录和显式补查', () => {
     });
     it('只有有界目录上的合法显式补查才跳过中间审阅', async () => {
         const context: JobContext = { id: 'lookup', trigger: 'manual', config: { previewEnabled: true }, input: { agenticDirectoryTruncated: true },
-            extractedTags: { recall_decision: '{"recalls":[],"lookup":"归还怀表"}' }, metadata: { startTime: 0, stepsExecuted: [] } };
+            extractedTags: { recall_decision: '{"recalls":[],"lookup":"归还怀表"}' }, metadata: { startTime: 0, stepsExecuted: [], directoryLookupSupported: true } };
         await new PrepareDirectoryLookup().execute(context);
         expect(context.metadata.directoryLookup).toBe('归还怀表'); expect(context.config.previewEnabled).toBe(false);
         const full = { ...context, metadata: { startTime: 0, stepsExecuted: [] }, input: { agenticDirectoryTruncated: false } };
         await new PrepareDirectoryLookup().execute(full); expect(full.metadata).not.toHaveProperty('directoryLookup');
+    });
+    it('不支持协议的模板不能触发补查，即使模型输出了 lookup', async () => {
+        const context: JobContext = { id: 'legacy-lookup', trigger: 'manual', config: { previewEnabled: true },
+            input: { agenticDirectoryTruncated: true }, extractedTags: { recall_decision: '{"recalls":[],"lookup":"归还怀表"}' },
+            metadata: { startTime: 0, stepsExecuted: [], directoryLookupSupported: false } };
+        await new PrepareDirectoryLookup().execute(context);
+        expect(context.metadata.directoryLookup).toBeUndefined();
+        expect(context.config.previewEnabled).toBe(true);
     });
     it('补查最多追加一次既有预处理调用，重复补查降级，普通空决策不追加调用', async () => {
         vi.spyOn(preprocessor, 'getConfig').mockReturnValue({ enabled: true, autoTrigger: true, preview: false, templateId: 'builtin_agentic_recall' });
@@ -410,5 +441,54 @@ describe('有界 Agentic 目录和显式补查', () => {
         expect((await preprocessor.process('归还怀表的约定')).success).toBe(false); expect(run).toHaveBeenCalledTimes(2);
         run.mockClear(); run.mockResolvedValue(result() as any);
         expect((await preprocessor.process('你好')).agenticRecalls).toEqual([]); expect(run).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('新安装和模板能力不覆盖目录开关', () => {
+    const context = (templateId?: string): JobContext => ({ id: 'directory-config', chatId, trigger: 'manual',
+        config: templateId ? { templateId } : {}, input: { text: '归还怀表' }, metadata: { startTime: 0, stepsExecuted: [] } });
+    beforeEach(async () => {
+        setChat('艾莉丝回到旧钟楼。');
+        tavern.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = true;
+        tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { mode: 'adaptive', maxRecords: 3, maxTokens: 0, allowLookup: true };
+        vi.spyOn(WorldInfoService, 'getScopes').mockReturnValue({ global: [], chat: [] } as any);
+        await getDbForChat(chatId).events.bulkPut(Array.from({ length: 40 }, (_, i) => ({ ...event('evt-' + i), timestamp: i })));
+    });
+
+    it.each(['builtin_agentic_recall', 'builtin_query_enhance', 'query_enhance', undefined])('新安装使用 %s 时都遵守目录数量，按实际模板决定补查', async templateId => {
+        const task = context(templateId);
+        await new FetchContext().execute(task);
+        expect((task.input.engramIndex.match(/<record /g) || []).length).toBe(3);
+        expect(task.input.engramIndex).toContain('lookup_allowed="false"');
+        await new BuildPrompt({ category: 'preprocessing' }).execute(task);
+        const supported = templateId === 'builtin_agentic_recall';
+        expect(task.metadata.directoryLookupSupported).toBe(supported);
+        expect(task.input.engramIndex).toContain(`lookup_allowed="${supported}"`);
+        expect(task.prompt?.templateId).toBe(supported ? 'builtin_agentic_recall' : 'builtin_query_enhance');
+        expect((task.input.engramIndex.match(/<record /g) || []).length).toBe(3);
+    });
+
+    it('没有补查标记的模板也遵守 Token 预算', async () => {
+        tavern.getTokenCountAsync = vi.fn(async (text: string) => ((text.match(/<record /g) || []).length + 1) * 30);
+        tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { mode: 'adaptive', maxRecords: 0, maxTokens: 100 };
+        const task = context('builtin_query_enhance');
+        await new FetchContext().execute(task);
+        expect(await tavern.getTokenCountAsync(task.input.engramIndex)).toBeLessThanOrEqual(100);
+        expect(task.input.agenticDirectoryTruncated).toBe(true);
+        await new BuildPrompt({ category: 'preprocessing' }).execute(task);
+        expect(task.metadata.directoryLookupSupported).toBe(false);
+    });
+
+    it('只有手动完整模式才忽略数量和 Token 限额', async () => {
+        tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { mode: 'full', maxRecords: 1, maxTokens: 1 };
+        const task = context('builtin_query_enhance');
+        await new FetchContext().execute(task);
+        expect((task.input.engramIndex.match(/<record /g) || []).length).toBe(40);
+        expect(task.input.agenticDirectoryTruncated).toBe(false);
+    });
+
+    it('自动选择时不再从已关闭模板中取默认模板', async () => {
+        tavern.extensionSettings.engram.apiSettings.promptTemplates = getBuiltInPromptTemplates().map(template => ({ ...template, enabled: false }));
+        await expect(new BuildPrompt({ category: 'preprocessing' }).execute(context())).rejects.toThrow('未找到可用模板');
     });
 });

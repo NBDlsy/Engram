@@ -1,4 +1,3 @@
-import { getBuiltInTemplateByCategory } from '@/config/types/defaults';
 import { Logger } from '@/core/logger';
 import { PromptLoader } from '@/integrations/llm/PromptLoader';
 import { getCurrentChatId } from '@/integrations/tavern';
@@ -47,7 +46,8 @@ export class BuildPrompt implements IStep {
         if (templateId) {
             // Priority 1: Use explicit templateId
             template = mergedTemplates.find(t => t.id === templateId);
-        } else if (category) {
+        }
+        if (!template && category) {
             // Priority 2: Use Enabled template in category
             const templates = mergedTemplates.filter(t => t.category === category && t.enabled);
             const customEnabled = templates.find(t => !t.isBuiltIn);
@@ -62,14 +62,18 @@ export class BuildPrompt implements IStep {
             }
         }
 
-        if (!template && category) {
-            // Priority 3: Fallback to builtin default
-            template = getBuiltInTemplateByCategory(category as any);
-            Logger.debug('BuildPrompt', `Fallback to builtin template: ${template?.name}`);
-        }
-
         if (!template) {
             throw new Error(`BuildPrompt: 未找到可用模板 (ID: ${templateId}, Category: ${category})`);
+        }
+
+        // 以实际选中的模板判断能力；缺少协议不再放开目录预算。
+        const supportsLookup = template.systemPrompt.includes('<lookup_rules>');
+        context.metadata.directoryLookupSupported = supportsLookup;
+        if (typeof context.input.engramIndex === 'string') {
+            const allowLookup = supportsLookup && context.input.agenticDirectoryTruncated === true
+                && SettingsManager.get('apiSettings')?.recallConfig?.agenticIndex?.allowLookup !== false;
+            context.input.engramIndex = context.input.engramIndex.replace(/lookup_allowed="(?:true|false)"/,
+                `lookup_allowed="${allowLookup}"`);
         }
 
         // 2. 准备变量

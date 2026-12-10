@@ -46,6 +46,19 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                 </div>
             </div>
 
+            <div className="p-4 rounded-lg border border-border/50 bg-card">
+                <div className="flex items-center justify-between gap-4">
+                    <div>
+                        <label htmlFor="engram-recall-receipt-toggle" className="text-sm font-medium">显示召回回执</label>
+                        <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                            在聊天中显示处理状态和决策原文，可沿用“回忆录”显示正则；关闭只隐藏展示，召回仍正常执行。
+                        </p>
+                    </div>
+                    <Switch id="engram-recall-receipt-toggle" checked={config.showRecallReceipt ?? true}
+                        onChange={showRecallReceipt => updateConfig({ showRecallReceipt })} />
+                </div>
+            </div>
+
             {/* 核心策略 */}
             <div className="space-y-4">
                 <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider px-1">
@@ -289,7 +302,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                     <Switch checked={config.agenticIndex?.mode === 'full'}
                         onChange={full => updateConfig({ agenticIndex: { ...config.agenticIndex, mode: full ? 'full' : 'adaptive' } })} />
                 </div>
-                <p className="text-xs text-muted-foreground">默认提供相关、近期和较早记录的有界目录；支持补查的模板可明确请求补查一次。旧模板自动保留完整目录。</p>
+                <p className="text-xs text-muted-foreground">关闭时所有模板均遵守目录数量和 Token 预算；支持协议的模板可明确补查一次，不支持的模板在当前目录中选择。只有手动开启才使用完整目录。</p>
                 {config.agenticIndex?.mode !== 'full' && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <NumberField label="Agentic 目录记录上限" description="目录候选数量；0 表示不限制数量" min={0} max={2000}

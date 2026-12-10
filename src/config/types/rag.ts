@@ -116,6 +116,9 @@ export interface RecallConfig {
     /** 策略 4: 是否使用 Agentic RAG (LLM 裁判式召回) */
     useAgenticRAG: boolean;
 
+    /** 是否在聊天中显示召回回执；旧配置缺省开启，只控制展示。 */
+    showRecallReceipt?: boolean;
+
     /** 策略 5: 是否使用关键词召回 (0 消耗模式) */
     useKeywordRecall?: boolean;
 
@@ -155,7 +158,7 @@ export interface RecallConfig {
     rerankWeight?: number;
     /** 按实际消息维护剧情时间、场景和事项状态，不增加独立模型调用。 */
     storyContext?: { enabled?: boolean; maxItems?: number };
-    /** Agentic 目录预算；full 保持旧的完整目录行为，adaptive 支持一次显式补查。 */
+    /** Agentic 目录预算；仅手动 full 提供完整目录，adaptive 的补查还需模板支持。 */
     agenticIndex?: { mode?: 'adaptive' | 'full'; maxRecords?: number; maxTokens?: number; allowLookup?: boolean };
 
     /** Embedding 详细配置 */

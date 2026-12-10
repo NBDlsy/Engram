@@ -83,6 +83,7 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     rerankWeight: 0.15,
     storyContext: { enabled: true, maxItems: 8 },
     agenticIndex: { mode: 'adaptive', maxRecords: 200, maxTokens: 6000, allowLookup: true },
+    showRecallReceipt: true,
     useAgenticRAG: false,
     useEmbedding: true,
     useKeywordRecall: true,

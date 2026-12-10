@@ -55,6 +55,7 @@ const server = createServer((req, res) => {
         const decisionDisplay = url.searchParams.has('decision-display');
         const decisionNative = url.searchParams.has('decision-native');
         const decisionRegexOnly = url.searchParams.has('decision-regex-only');
+        const freshBuiltin = url.searchParams.has('fresh-builtin');
         const hostDocStyles = featureGuide && url.searchParams.has('host-doc-styles');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
         const scriptFile = url.searchParams.has('legacy') ? 'dist/index.js' : manifest.js;
@@ -82,7 +83,7 @@ const server = createServer((req, res) => {
             }, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
                 chat: ${decisionDisplay ? "[{ name: 'User', is_user: true, mes: '本轮用户问题' }]" : '[]'}, characters: [], characterId: null, chatId: ${decisionDisplay ? JSON.stringify('browser-decision-' + url.searchParams.get('run')) : sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : recall ? JSON.stringify('browser-recall-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false } }, promptTemplates: [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                extensionSettings: ${decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
@@ -90,9 +91,11 @@ const server = createServer((req, res) => {
             window.$ = window.jQuery = () => ({ on(){}, off(){}, trigger(){} });
             ${decisionDisplay ? `
                 window.__decisionCalls = 0;
+                window.__decisionRequests = [];
                 window.__decisionOutput = '<recall_decision>{"recalls":[]}</recall_decision>';
-                window.TavernHelper = { generateRaw: async () => {
+                window.TavernHelper = { generateRaw: async options => {
                     window.__decisionCalls++;
+                    window.__decisionRequests.push(options.ordered_prompts || []);
                     if (window.__holdDecision) {return new Promise(resolve => {window.__releaseDecision = resolve;});}
                     return window.__decisionOutput;
                 } };
@@ -260,6 +263,9 @@ try {
         { name: '酒馆正则聊天召回决策展示与回忆录折叠', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true },
         { name: '窄屏酒馆正则聊天召回决策展示与回忆录折叠', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, mobile: true },
         { name: '旧显示接口酒馆正则聊天召回决策展示', query: '?decision-display=1&decision-regex-only=1', decisionDisplay: true, decisionRegexOnly: true },
+        { name: '新安装Agentic目录预算与手动完整模式', query: '?decision-display=1&fresh-builtin=1', decisionDisplay: true, freshBuiltin: true },
+        { name: '召回回执独立开关与召回执行分离', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true },
+        { name: '窄屏召回回执独立开关与有效记录恢复', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true, mobile: true },
         { name: '第三阶段跨日、兑现及编辑回放', query: '?recall=1&story=1', recall: true, story: true },
         { name: '窄屏第三阶段状态设置与换回复回放', query: '?recall=1&story=1', recall: true, story: true, mobile: true },
         { name: '独立基准测试开关、实测、导出及停止', query: '?benchmark=1', benchmark: true },
@@ -303,6 +309,10 @@ try {
                         const tx = db.transaction('events', 'readwrite');
                         tx.objectStore('events').put({ id: 'receipt-event', summary: '钟楼里的旧约定', timestamp: 1,
                             level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                        ${scenario.freshBuiltin ? `for (let index = 0; index < 40; index++) {
+                            tx.objectStore('events').put({ id: 'directory-' + index, summary: '普通交谈 ' + index, timestamp: index + 2,
+                                level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                        }` : ''}
                         tx.oncomplete = () => {db.close(); resolve(true);};
                         tx.onerror = () => {db.close(); reject(tx.error);};
                     };
@@ -330,6 +340,12 @@ try {
                 await makeQuestion('请回忆钟楼里的约定', raw);
                 await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
                 assert.equal(await evaluate('window.__decisionCalls'), 1, '展示决策不应增加模型调用');
+                if (scenario.freshBuiltin) {
+                    const userPrompt = await evaluate(`window.__decisionRequests[0].find(prompt => prompt.role === 'user').content`);
+                    assert.equal((userPrompt.match(/<record /g) || []).length, 3, '新安装的内置模板应严格遵守目录数量');
+                    assert.ok(userPrompt.includes('lookup_allowed="true"'), '实际内置模板支持补查时应正确启用协议');
+                    assert.ok(await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.promptTemplates.every(template => template.isBuiltIn)`), '新安装用例不能依赖自定义模板');
+                }
                 assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].mes`), '请回忆钟楼里的约定');
                 assert.equal(await evaluate(`document.querySelector('#chat .mes_text').textContent`), '请回忆钟楼里的约定');
                 await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').click()`);
@@ -357,6 +373,14 @@ try {
                 assert.ok(await evaluate(`Array.from(document.querySelectorAll('#chat .engram-recall-decision, #chat .engram-recall-decision pre')).every(element => {
                     const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1;
                 })`), '决策展示在桌面和手机上均应完整显示');
+                assert.ok(await evaluate(`(() => {
+                    const receipt = document.querySelector('[data-testid="agentic-recall-receipt"]');
+                    const card = receipt.getBoundingClientRect();
+                    const parent = receipt.parentElement.getBoundingClientRect();
+                    return card.width <= 521 && Math.abs(card.left + card.width / 2 - parent.left - parent.width / 2) <= 1;
+                })()`), '召回回执应收窄并在消息内容区居中');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-status')).textAlign`), 'center');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision pre')).textAlign`), 'left', '决策原文仍应便于阅读');
                 if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
                     mkdirSync(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), { recursive: true });
                     const screenshot = await call('Page.captureScreenshot', { format: 'png' });
@@ -373,23 +397,72 @@ try {
                     await fireDecisionEvent('settings_updated');
                     assert.equal(await evaluate('window.__decisionCalls'), 1, '重新应用显示正则不应再次请求模型');
                 }
+                const extraCalls = scenario.receiptControls ? 1 : 0;
+                if (scenario.receiptControls) {
+                    const openControls = async () => {
+                        await evaluate(`document.getElementById('engram-drawer-icon').click()`);
+                        await waitFor(`!!document.querySelector('button[title="关闭扩展"]')`);
+                        await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据处理').click()`);
+                        await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
+                        await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '召回配置').click()`);
+                        await waitFor(`!!document.getElementById('engram-recall-receipt-toggle')`);
+                    };
+                    const closeControls = async () => {
+                        await evaluate(`document.querySelector('button[title="关闭扩展"]').click()`);
+                        await waitFor(`!document.getElementById('engram-panel-root')`);
+                    };
+                    await evaluate(`window.__receiptOriginalMessage = window.SillyTavern.getContext().chat[0]`);
+                    await openControls();
+                    assert.equal(await evaluate(`document.getElementById('engram-recall-receipt-toggle').getAttribute('aria-checked')`), 'true', '旧配置缺省应保持开启');
+                    await evaluate(`document.getElementById('engram-recall-receipt-toggle').click()`);
+                    await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt === false && !document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                    assert.ok(await evaluate(`(() => { const config = window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig;
+                        return config.enabled && config.useAgenticRAG && config.usePreprocessing && config.useKeywordRecall; })()`), '展示开关不能修改实际召回策略');
+                    await closeControls();
+                    await fireDecisionEvent('user_message_rendered', [0]);
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '关闭后消息重绘不能恢复展示');
+                    await pause(1100);
+                    await makeQuestion('隐藏展示仍然执行召回', '<recall_decision>{"recalls":[]}</recall_decision>');
+                    assert.equal(await evaluate('window.__decisionCalls'), 2, '关闭展示仍应正常调用召回模型');
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '关闭期间不生成回执卡片');
+                    assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].mes`), '隐藏展示仍然执行召回');
+                    await evaluate(`(() => {
+                        window.SillyTavern.getContext().chat = [window.__receiptOriginalMessage];
+                        document.querySelector('#chat .mes_text').textContent = window.__receiptOriginalMessage.mes;
+                    })()`);
+                    await openControls();
+                    assert.equal(await evaluate(`document.getElementById('engram-recall-receipt-toggle').getAttribute('aria-checked')`), 'false', '开关状态应保存');
+                    await evaluate(`document.getElementById('engram-recall-receipt-toggle').click()`);
+                    await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt === true && !!document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 2, '恢复展示不能再次调用模型');
+                    await closeControls();
+                }
                 await evaluate(`document.querySelector('#chat .mes_block').innerHTML = '<div class="mes_text">请回忆钟楼里的约定</div>'`);
                 await fireDecisionEvent('user_message_rendered', [0]);
                 assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 1, '重绘后应恢复回执且不重复');
-                assert.equal(await evaluate('window.__decisionCalls'), 1);
+                assert.equal(await evaluate('window.__decisionCalls'), 1 + extraCalls);
                 await fireDecisionEvent('message_edited', [0]);
                 assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '编辑消息后应撤下旧回执');
                 await pause(1100);
+                if (scenario.freshBuiltin) {
+                    await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.agenticIndex.mode = 'full'`);
+                }
                 await makeQuestion('本轮不需要旧记忆', '<recall_decision>{"recalls":[]}</recall_decision>');
                 await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
                 assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('空决策')`));
+                if (scenario.freshBuiltin) {
+                    const userPrompt = await evaluate(`window.__decisionRequests[1].find(prompt => prompt.role === 'user').content`);
+                    assert.equal((userPrompt.match(/<record /g) || []).length, 41, '只有手动完整模式才提供全部目录');
+                    assert.ok(userPrompt.includes('lookup_allowed="false"'));
+                    await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.agenticIndex.mode = 'adaptive'`);
+                }
                 await pause(1100);
                 await makeQuestion('本轮决策中的 ID 不存在', '<recall_decision>{"recalls":[{"id":"missing-event","score":0.9}]}</recall_decision>');
                 await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'fallback'`);
                 await pause(1100);
                 await makeQuestion('本轮决策格式错误', '<recall_decision>{"recalls":"invalid"}</recall_decision>');
                 await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'fallback'`);
-                assert.equal(await evaluate('window.__decisionCalls'), 4);
+                assert.equal(await evaluate('window.__decisionCalls'), 4 + extraCalls);
                 await pause(1100);
                 await evaluate(`(() => {
                     const context = window.SillyTavern.getContext();
@@ -408,7 +481,7 @@ try {
                 })()`);
                 await fireDecisionEvent('user_message_rendered', [1]);
                 await waitFor(`document.querySelector('#chat .mes[mesid="1"] [data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
-                assert.equal(await evaluate('window.__decisionCalls'), 5, '待显示回执绑定到新消息时不应再次调用模型');
+                assert.equal(await evaluate('window.__decisionCalls'), 5 + extraCalls, '待显示回执绑定到新消息时不应再次调用模型');
                 await pause(1100);
                 await evaluate(`(() => {
                     const context = window.SillyTavern.getContext();
