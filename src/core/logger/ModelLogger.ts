@@ -2,8 +2,10 @@
  * ModelLogger - 模型调用日志
  *
  * 记录所有 LLM 调用的发送和接收信息
- * 仅内存存储，不导出，不持久化
+ * 在当前浏览器保留最新 30 次调用，发送和接收作为一组持久化
  */
+
+import { LOG_HISTORY_LIMIT, PersistentLogStore } from './PersistentLogStore';
 
 /**
  * V1.5.2: 合法的调用类型。视图与存储共用同一份，避免再次出现「存了表外的 type」。
@@ -73,16 +75,54 @@ export interface ModelLogEntry {
     floorRange?: [number, number];
 }
 
-/** 最大日志条目数 */
-const MAX_ENTRIES = 100;
+export interface StoredModelLog {
+    id: string;
+    sent: ModelLogEntry;
+    received?: ModelLogEntry;
+}
 
 /**
  * ModelLogger 类
  * 管理模型调用日志
  */
-class ModelLoggerClass {
+export class ModelLoggerClass {
     private entries: ModelLogEntry[] = [];
     private listeners = new Set<() => void>();
+    private clearVersion = 0;
+
+    constructor(private readonly storage = new PersistentLogStore<StoredModelLog>('model')) {
+        const version = this.clearVersion;
+        void this.storage.load(isStoredModelLog).then(saved => {
+            if (version !== this.clearVersion) {return;}
+            const current = this.getPaired();
+            const currentIds = new Set(current.map(pair => pair.sent.id));
+            const restored = saved.filter(pair => !currentIds.has(pair.id)).map(pair => {
+                const sent = { ...pair.sent, type: normalizeLogType(pair.sent.type) };
+                const received = pair.received
+                    ? { ...pair.received, type: normalizeLogType(pair.received.type) }
+                    : undefined;
+                if (received) {
+                    sent.status = received.status;
+                    sent.duration = received.duration ?? sent.duration;
+                } else if (sent.status === 'pending') {
+                    // 刷新后的页面无法继续接收旧请求，不能一直显示等待响应。
+                    sent.status = 'cancelled';
+                    sent.error = '页面已刷新，未保存调用结果';
+                }
+                return { id: sent.id, sent, received };
+            });
+            const pairs = [...current, ...restored].slice(0, LOG_HISTORY_LIMIT);
+            this.entries = pairs.flatMap(pair => pair.received ? [pair.received, pair.sent] : [pair.sent]);
+            // 仅更新仍被保留的旧请求，避免把已淘汰记录重新写回。
+            for (const pair of restored) {
+                if (pairs.includes(pair) && pair.sent.status === 'cancelled'
+                    && saved.find(item => item.id === pair.id)?.sent.status === 'pending') {
+                    void this.storage.save(pair);
+                }
+            }
+            this.notifyListeners();
+        });
+    }
 
     /**
      * 创建新的日志条目（发送阶段）
@@ -120,6 +160,7 @@ class ModelLoggerClass {
 
         this.entries.unshift(entry);
         this.trimEntries();
+        void this.storage.save({ id, sent: entry });
         this.notifyListeners();
 
         return id;
@@ -154,19 +195,15 @@ class ModelLoggerClass {
             type: entry.type,
         };
 
-        // 更新原条目状态
-        entry.status = data.status;
-        entry.duration = data.duration;
-
-        // 在发送条目后插入接收条目
+        // 同一调用更新接收结果，避免重复接收记录；不改变发送顺序。
+        const sent = { ...entry, status: data.status, duration: data.duration, error: data.error };
+        this.entries = this.entries.filter(e => e.id !== receiveEntry.id)
+            .map(e => e.id === id ? sent : e);
         const index = this.entries.findIndex(e => e.id === id);
-        if (index !== -1) {
-            this.entries.splice(index, 0, receiveEntry);
-        } else {
-            this.entries.unshift(receiveEntry);
-        }
+        this.entries.splice(index, 0, receiveEntry);
 
         this.trimEntries();
+        void this.storage.save({ id, sent, received: receiveEntry });
         this.notifyListeners();
     }
 
@@ -234,7 +271,9 @@ class ModelLoggerClass {
      * 清除所有日志
      */
     clear(): void {
+        this.clearVersion++;
         this.entries = [];
+        void this.storage.clear();
         this.notifyListeners();
     }
 
@@ -243,6 +282,7 @@ class ModelLoggerClass {
      */
     subscribe(listener: () => void): () => void {
         this.listeners.add(listener);
+        listener();
         return () => this.listeners.delete(listener);
     }
 
@@ -257,9 +297,9 @@ class ModelLoggerClass {
      * 裁剪条目
      */
     private trimEntries(): void {
-        if (this.entries.length > MAX_ENTRIES * 2) {
-            this.entries = this.entries.slice(0, MAX_ENTRIES * 2);
-        }
+        const retained = new Set(this.entries.filter(entry => entry.direction === 'sent')
+            .slice(0, LOG_HISTORY_LIMIT).flatMap(entry => [entry.id, `${entry.id}_recv`]));
+        this.entries = this.entries.filter(entry => retained.has(entry.id));
     }
 
     /**
@@ -270,6 +310,20 @@ class ModelLoggerClass {
             listener();
         }
     }
+}
+
+function isStoredModelLog(value: unknown): value is StoredModelLog {
+    if (!value || typeof value !== 'object') {return false;}
+    const pair = value as StoredModelLog;
+    const validEntry = (entry: ModelLogEntry | undefined, direction: ModelLogEntry['direction']) =>
+        !!entry && typeof entry.id === 'string' && Number.isFinite(entry.timestamp)
+        && entry.direction === direction
+        && ['pending', 'success', 'error', 'cancelled'].includes(entry.status)
+        && [entry.systemPrompt, entry.userPrompt, entry.response, entry.error]
+            .every(text => text === undefined || typeof text === 'string');
+    return typeof pair.id === 'string' && validEntry(pair.sent, 'sent') && pair.sent.id === pair.id
+        && (pair.received === undefined || (validEntry(pair.received, 'received')
+            && pair.received.id === `${pair.id}_recv`));
 }
 
 /** 单例实例 */

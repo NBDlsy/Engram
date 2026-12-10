@@ -86,7 +86,7 @@ const LogCard: React.FC<{
     const typeConfig = TYPE_LABELS[sent.type] ?? TYPE_LABELS.other;
 
     return (
-        <div className="border border-border rounded-lg overflow-hidden bg-card">
+        <div data-testid="model-log-entry" className="border border-border rounded-lg overflow-hidden bg-card">
             {/* 头部 */}
             <div
                 className="flex items-center gap-2 px-3 py-2 bg-muted-20 cursor-pointer hover:bg-muted-30"
@@ -187,6 +187,9 @@ const LogCard: React.FC<{
                                 等待响应...
                             </div>
                         )}
+                        {!received && sent.status === 'cancelled' && sent.error && (
+                            <div className="text-sm text-orange-400">{sent.error}</div>
+                        )}
                     </div>
                 </div>
             )}
@@ -206,7 +209,7 @@ export const ModelLog: React.FC = () => {
     }, []);
 
     return (
-        <div className="flex flex-col h-full">
+        <div data-testid="model-log" className="flex flex-col h-full">
             {/* 头部 */}
             <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
                 <div className="flex items-center gap-2">
@@ -224,6 +227,9 @@ export const ModelLog: React.FC = () => {
             </div>
 
             {/* 日志列表 */}
+            <p className="px-4 py-2 text-xs text-muted-foreground border-b border-border/50 shrink-0">
+                本浏览器保留最新 30 次调用，发送与接收为一组，刷新后可查看。
+            </p>
             <div className="flex-1 overflow-y-auto p-4">
                 {logs.length === 0 ? (
                     <div className="flex flex-col items-center justify-center h-full text-muted-foreground gap-3">

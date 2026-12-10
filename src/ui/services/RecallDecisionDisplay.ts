@@ -208,25 +208,37 @@ class RecallDecisionDisplay {
             const native = this.nativeContent(decision, index, context.chat.length - index - 1);
             // 已有正则提供折叠框时直接使用，避免再嵌套一层折叠。
             const nativeFold = Boolean(native?.querySelector('details'));
-            const details = document.createElement(nativeFold ? 'div' : 'details');
-            details.className = 'engram-recall-decision';
-            details.dataset.receiptId = String(record.id);
-            details.dataset.status = record.status;
-            details.dataset.testid = 'agentic-recall-receipt';
-            const summary = document.createElement(nativeFold ? 'div' : 'summary');
-            summary.className = 'engram-recall-status';
+            const receipt = document.createElement('div');
+            receipt.className = 'engram-recall-decision';
+            receipt.dataset.receiptId = String(record.id);
+            receipt.dataset.status = record.status;
+            receipt.dataset.testid = 'agentic-recall-receipt';
+            const heading = document.createElement('div');
+            heading.className = 'engram-recall-status';
             const status = record.status === 'applied' ? '已应用' : record.status === 'fallback' ? '未采用，已兜底' : '未应用';
-            summary.textContent = `Agentic 召回 · ${status}${record.status === 'applied' ? ` · ${record.events} 条事件` : ''}${nativeFold ? '' : ' · 查看决策'}`;
-            const description = document.createElement('p');
-            description.textContent = record.detail;
+            const count = record.status === 'applied' && record.events === 0
+                ? ' · 空决策（0 条事件）'
+                : record.status !== 'not_applied' ? ` · ${record.events} 条事件` : '';
+            heading.textContent = `Agentic 召回 · ${status}${count}`;
+            // 具体失败或未采用原因保留为提示，不再重复占用一行正文。
+            heading.title = record.detail;
             const pre = document.createElement('pre');
             // 用 textContent 展示标签和 JSON，防止模型输出被浏览器当作 HTML 执行。
             pre.textContent = decision;
-            details.append(summary, description, native || pre);
+            receipt.append(heading);
+            if (nativeFold) {
+                receipt.append(native!);
+            } else {
+                const fold = document.createElement('details');
+                const summary = document.createElement('summary');
+                summary.textContent = '回忆录';
+                fold.append(summary, native || pre);
+                receipt.append(fold);
+            }
             record.displayFormatter = helper?.formatAsDisplayedMessage;
             record.regexFormatter = helper?.formatAsTavernRegexedString;
             // 放在正文节点外，原始消息文本及后续提示词保持不变。
-            textElement.after(details);
+            textElement.after(receipt);
         }
     }
 }

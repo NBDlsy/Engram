@@ -86,5 +86,5 @@ interface RecallLogStore {
  */
 const DEFAULT_RECALL_LOG_STORE: RecallLogStore = {
     logs: [],
-    maxLogs: 50,
+    maxLogs: 30,
 };

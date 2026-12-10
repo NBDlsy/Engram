@@ -2,7 +2,7 @@
     box-sizing: border-box;
     width: min(100%, 520px);
     max-width: 100%;
-    margin: 10px auto 0;
+    margin: 10px 0 0;
     padding: 8px 12px;
     border: 1px solid var(--SmartThemeBorderColor, #666);
     border-radius: 8px;
@@ -10,6 +10,7 @@
     color: var(--SmartThemeBodyColor, #ddd);
     font-size: 12px;
     line-height: 1.6;
+    text-align: left;
     white-space: normal !important;
     overflow-wrap: anywhere;
 }
@@ -17,14 +18,14 @@
 #chat .engram-recall-decision summary {
     cursor: pointer;
     font-weight: 600;
-    text-align: center;
+    text-align: left !important;
     line-height: 1.6;
     white-space: normal !important;
 }
 
 #chat .engram-recall-status {
     font-weight: 600;
-    text-align: center;
+    text-align: left;
     line-height: 1.6;
     white-space: normal !important;
 }
@@ -38,7 +39,7 @@
 #chat .engram-recall-decision p {
     margin: 6px 0;
     font-size: 12px;
-    text-align: center;
+    text-align: left;
     line-height: 1.6;
     white-space: normal !important;
 }

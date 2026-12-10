@@ -51,6 +51,7 @@ const server = createServer((req, res) => {
         const databaseExport = url.searchParams.has('export');
         const recall = url.searchParams.has('recall');
         const benchmark = url.searchParams.has('benchmark');
+        const logHistory = url.searchParams.has('log-history');
         const featureGuide = url.searchParams.has('guide');
         const decisionDisplay = url.searchParams.has('decision-display');
         const decisionNative = url.searchParams.has('decision-native');
@@ -83,7 +84,7 @@ const server = createServer((req, res) => {
             }, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
                 chat: ${decisionDisplay ? "[{ name: 'User', is_user: true, mes: '本轮用户问题' }]" : '[]'}, characters: [], characterId: null, chatId: ${decisionDisplay ? JSON.stringify('browser-decision-' + url.searchParams.get('run')) : sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : recall ? JSON.stringify('browser-recall-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                extensionSettings: ${logHistory ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:model', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
             window.SillyTavern = { getContext: () => context };
@@ -266,6 +267,8 @@ try {
         { name: '新安装Agentic目录预算与手动完整模式', query: '?decision-display=1&fresh-builtin=1', decisionDisplay: true, freshBuiltin: true },
         { name: '召回回执独立开关与召回执行分离', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true },
         { name: '窄屏召回回执独立开关与有效记录恢复', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true, mobile: true },
+        { name: '日志各保留30条、刷新恢复与独立清空', query: '?log-history=1', logHistory: true },
+        { name: '窄屏日志各保留30条、刷新恢复与独立清空', query: '?log-history=1', logHistory: true, mobile: true },
         { name: '第三阶段跨日、兑现及编辑回放', query: '?recall=1&story=1', recall: true, story: true },
         { name: '窄屏第三阶段状态设置与换回复回放', query: '?recall=1&story=1', recall: true, story: true, mobile: true },
         { name: '独立基准测试开关、实测、导出及停止', query: '?benchmark=1', benchmark: true },
@@ -299,6 +302,102 @@ try {
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
+            if (scenario.logHistory) {
+                await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'EngramLogs'))`);
+                // 写入与生产存储相同的完整记录，再通过真实页面刷新和按钮验证恢复。
+                await evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('EngramLogs');
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction(['recall', 'model'], 'readwrite');
+                        for (const name of ['recall', 'model']) {tx.objectStore(name).clear();}
+                        for (let index = 0; index < 30; index++) {
+                            const recallId = 'history-recall-' + index;
+                            tx.objectStore('recall').put({ id: recallId, value: {
+                                id: recallId, timestamp: index + 1, query: recallId, mode: 'keyword',
+                                results: [{ eventId: 'event-' + index, summary: 'history-detail-' + index,
+                                    category: '约定', embeddingScore: 0, keywordScore: 0.8, isTopK: true, isReranked: false }],
+                                stats: { totalCandidates: 1, topKCount: 1, rerankCount: 0, latencyMs: index },
+                            } });
+                            const modelId = 'history-model-' + index;
+                            const sent = { id: modelId, timestamp: index + 1, type: 'query', direction: 'sent',
+                                status: index === 29 ? 'pending' : 'success', systemPrompt: 'history-system-' + index,
+                                userPrompt: 'history-user-' + index, duration: index };
+                            const received = index === 29 ? undefined : {
+                                id: modelId + '_recv', timestamp: index + 2, type: 'query', direction: 'received',
+                                status: 'success', response: 'history-response-' + index, duration: index,
+                            };
+                            tx.objectStore('model').put({ id: modelId, value: { id: modelId, sent, received } });
+                        }
+                        tx.oncomplete = () => {db.close(); resolve(true);};
+                        tx.onerror = () => {db.close(); reject(tx.error);};
+                    };
+                })`);
+                const reloadLogs = async () => {
+                    await evaluate('window.__beforeLogReload = true');
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeLogReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                    await assertEntrances();
+                    await evaluate("document.getElementById('engram-drawer-icon').click()");
+                    await waitFor(`!!document.querySelector('[data-testid="model-log"]')`);
+                };
+                const openRecallLogs = async () => {
+                    await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root button')).find(button => button.textContent.trim() === '召回日志').click()`);
+                    await waitFor(`!!document.querySelector('[data-testid="recall-log-title"]')`);
+                };
+                const readLogCounts = () => evaluate(`new Promise((resolve, reject) => {
+                    const request = indexedDB.open('EngramLogs');
+                    request.onerror = () => reject(request.error);
+                    request.onsuccess = () => {
+                        const db = request.result;
+                        const tx = db.transaction(['recall', 'model']);
+                        const recall = tx.objectStore('recall').count();
+                        const model = tx.objectStore('model').count();
+                        tx.oncomplete = () => {db.close(); resolve({ recall: recall.result, model: model.result });};
+                        tx.onerror = () => {db.close(); reject(tx.error);};
+                    };
+                })`);
+                await reloadLogs();
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                await evaluate(`document.querySelector('[data-testid="model-log-entry"]').firstElementChild.click()`);
+                await waitFor(`document.querySelector('[data-testid="model-log"]').textContent.includes('页面已刷新，未保存调用结果')`);
+                assert.ok(await evaluate(`document.querySelector('[data-testid="model-log-entry"]').textContent.includes('history-system-29')`));
+                await evaluate(`document.querySelectorAll('[data-testid="model-log-entry"]')[1].firstElementChild.click()`);
+                assert.ok(await evaluate(`document.querySelectorAll('[data-testid="model-log-entry"]')[1].textContent.includes('history-response-28')`));
+                assert.equal(await evaluate(`document.querySelectorAll('[data-testid="model-log-entry"] .animate-spin').length`), 0);
+                await openRecallLogs();
+                await waitFor(`document.querySelectorAll('[data-testid="recall-log-entry"]').length === 30`);
+                assert.ok(await evaluate(`document.querySelector('[data-testid="recall-log-entry"]').textContent.includes('history-recall-29')`));
+                await evaluate(`document.querySelector('[data-testid="recall-log-entry"]').click()`);
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('history-detail-29')`);
+                assert.ok(await evaluate(`document.getElementById('engram-panel-root').textContent.includes('本浏览器保留最新 30 条')`)
+                    || scenario.mobile, '窄屏详情可返回列表查看保留说明');
+                // 重新刷新回到模型页，真实点击清空按钮，召回页仍保留 30 条。
+                await reloadLogs();
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                await evaluate(`document.querySelector('[data-testid="model-log"] button[title="清除日志"]').click()`);
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 0`);
+                await waitFor(`(async () => {
+                    const request = indexedDB.open('EngramLogs');
+                    return await new Promise(resolve => {request.onsuccess = () => {
+                        const db = request.result; const read = db.transaction('model').objectStore('model').count();
+                        read.onsuccess = () => {db.close(); resolve(read.result === 0);};
+                    };});
+                })()`);
+                assert.deepEqual(await readLogCounts(), { recall: 30, model: 0 });
+                await reloadLogs();
+                await waitFor(`document.querySelector('[data-testid="model-log"]').textContent.includes('暂无模型调用记录')`);
+                await openRecallLogs();
+                await waitFor(`document.querySelectorAll('[data-testid="recall-log-entry"]').length === 30`);
+                await evaluate(`document.querySelector('[data-testid="recall-log-title"]').parentElement.parentElement.querySelector('button[title="清除日志"]').click()`);
+                await waitFor(`document.querySelectorAll('[data-testid="recall-log-entry"]').length === 0`);
+                await reloadLogs();
+                await openRecallLogs();
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('暂无召回记录')`);
+                assert.deepEqual(await readLogCounts(), { recall: 0, model: 0 });
+                assert.deepEqual(await evaluate('window.__errors'), []);
+            }
             if (scenario.decisionDisplay) {
                 await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'Engram_' + window.SillyTavern.getContext().chatId))`);
                 await evaluate(`new Promise((resolve, reject) => {
@@ -368,6 +467,11 @@ try {
                     assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('window.__decisionHtmlExecuted')`), '代码区域应保留决策原文中的标签文字');
                 }
                 assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`));
+                assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] .engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 1 条事件');
+                assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"] > p').length`), 0, '不再额外显示重复的状态说明');
+                assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"] > .engram-recall-status').length`), 1, '只显示一行状态');
+                assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').tagName`), 'DIV', '状态在折叠框外保持可见');
+                assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录', '显示正则不可用时也提供回忆录折叠框');
                 assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0, '决策原文应转义展示');
                 assert.equal(await evaluate('Boolean(window.__decisionHtmlExecuted)'), false);
                 assert.ok(await evaluate(`Array.from(document.querySelectorAll('#chat .engram-recall-decision, #chat .engram-recall-decision pre')).every(element => {
@@ -377,9 +481,12 @@ try {
                     const receipt = document.querySelector('[data-testid="agentic-recall-receipt"]');
                     const card = receipt.getBoundingClientRect();
                     const parent = receipt.parentElement.getBoundingClientRect();
-                    return card.width <= 521 && Math.abs(card.left + card.width / 2 - parent.left - parent.width / 2) <= 1;
-                })()`), '召回回执应收窄并在消息内容区居中');
-                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-status')).textAlign`), 'center');
+                    const style = getComputedStyle(receipt.parentElement);
+                    const contentLeft = parent.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
+                    return card.width <= 521 && Math.abs(card.left - contentLeft) <= 1;
+                })()`), '召回回执应在消息内容区靠左排列');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-status')).textAlign`), 'left');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision summary')).textAlign`), 'left');
                 assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision pre')).textAlign`), 'left', '决策原文仍应便于阅读');
                 if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
                     mkdirSync(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), { recursive: true });

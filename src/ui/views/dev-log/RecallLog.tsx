@@ -52,6 +52,7 @@ interface LogListItemProps {
 
 const LogListItem: React.FC<LogListItemProps> = ({ entry, isSelected, onSelect }) => (
         <motion.div
+            data-testid="recall-log-entry"
             layout
             initial={{ opacity: 0, x: -20 }}
             animate={{ opacity: 1, x: 0 }}
@@ -579,7 +580,7 @@ export const RecallLog: React.FC = () => {
             <div className="flex items-center justify-between px-4 py-3 border-b border-border shrink-0">
                 <div className="flex items-center gap-2">
                     <Target size={16} className="text-primary" />
-                    <span className="font-medium text-foreground">召回日志</span>
+                    <span data-testid="recall-log-title" className="font-medium text-foreground">召回日志</span>
                     <span className="text-xs text-muted-foreground">({logs.length})</span>
                 </div>
                 <button
@@ -592,6 +593,9 @@ export const RecallLog: React.FC = () => {
             </div>
 
             {/* 主内容区 - Master-Detail 布局 */}
+            <p className="px-4 py-2 text-xs text-muted-foreground border-b border-border/50 shrink-0">
+                本浏览器保留最新 30 条，刷新后可查看。
+            </p>
             <div className="flex-1 flex min-h-0">
                 {/* 左侧：日志列表 */}
                 <div className={`
