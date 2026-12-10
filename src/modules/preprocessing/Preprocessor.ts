@@ -184,6 +184,7 @@ class Preprocessor {
 
             return {
                 agenticRecalls,
+                recallDecision: hasRecallOutput ? recallDecisionRaw || rawOutput : undefined,
                 output: output,
                 processingTime,
                 query: query,

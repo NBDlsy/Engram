@@ -19,6 +19,7 @@ import { retriever, type RetrievalResult } from '@/modules/rag/retrieval/Retriev
 import { regexProcessor } from "@/modules/workflow/steps/processing/RegexProcessor";
 import { storyContextService } from '@/modules/memory/StoryContextService';
 import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
+import { recallDecisionDisplay, type RecallDecisionReceipt } from '@/ui/services/RecallDecisionDisplay';
 interface GenerationAfterCommandsParams {
     automatic_trigger?: boolean;
     force_name2?: boolean;
@@ -44,6 +45,7 @@ class Injector {
      */
     public init() {
         if (this.isInitialized) {return;}
+        recallDecisionDisplay.init();
 
         Logger.info(LogModule.RAG_INJECT, '开始初始化 V0.8 预处理注入器...');
         console.log('[Injector] Starting initialization...');
@@ -311,6 +313,7 @@ class Injector {
             let finalOutput = userInput;
             const queries: string[] = [];
             let preprocessResult: import('@/modules/preprocessing/types').PreprocessingResult | null = null;
+            let decisionReceipt: RecallDecisionReceipt | undefined;
             let completed = false;
             const cancel = () => {
                 if (this.processingTask !== task) {return;}
@@ -331,6 +334,7 @@ class Injector {
                 if (recallConfig.usePreprocessing && preprocessorConfig.enabled && preprocessorConfig.autoTrigger
                     && !(isRetry && wasProcessed)) {
                     try {
+                        if (targetSource === 'chat') {recallDecisionDisplay.clearMessage(lastMessage);}
                         // 设置用户输入到宏缓存
                         MacroService.setUserInput(userInput);
                         await MacroService.refreshCache();
@@ -338,6 +342,19 @@ class Injector {
 
                         preprocessResult = await preprocessor.process(userInput);
                         if (!isCurrent()) {return;}
+
+                        const decision = preprocessResult.recallDecision
+                            ?? regexProcessor.captureTag(preprocessResult.rawOutput || '', 'recall_decision');
+                        if (preprocessResult.success && decision) {
+                            decisionReceipt = {
+                                decision,
+                                status: 'not_applied',
+                                events: 0,
+                                detail: !Array.isArray(preprocessResult.agenticRecalls) ? '召回决策格式无效，未作为 Agentic 决策应用。'
+                                    : !recallConfig.useAgenticRAG ? '召回决策已解析，但 Agentic 召回未启用。'
+                                    : '召回决策已解析，尚未应用。',
+                            };
+                        }
 
                         if (preprocessResult.success && preprocessResult.output) {
                             const cleanedOutput = regexProcessor.process(preprocessResult.output, 'output');
@@ -390,14 +407,23 @@ class Injector {
                                 if (accepted) {
                                     if (!await this.applyRecallResult(agenticResult, isCurrent)) {return;}
                                     ragHandled = true;
+                                    if (decisionReceipt) {
+                                        decisionReceipt.status = 'applied';
+                                        decisionReceipt.events = agenticResult.nodes.length;
+                                        decisionReceipt.detail = agenticResult.nodes.length
+                                            ? `本轮决策已应用，注入 ${agenticResult.nodes.length} 条事件。`
+                                            : '本轮为空决策，已按有效决策处理，未补入关键词事件。';
+                                    }
                                     Logger.info(LogModule.RAG_INJECT, 'Agentic 召回决策已应用', {
                                         events: agenticResult.nodes.length,
                                         entities: agenticResult.recalledEntities?.length || 0
                                     });
                                 } else {
+                                    if (decisionReceipt) {decisionReceipt.detail = '决策中的事件 ID 无效，未采用该决策。';}
                                     Logger.warn(LogModule.RAG_INJECT, 'Agentic ID 无效，尝试传统检索');
                                 }
                             } catch (error) {
+                                if (decisionReceipt) {decisionReceipt.detail = 'Agentic 召回失败，未采用该决策。';}
                                 Logger.warn(LogModule.RAG_INJECT, 'Agentic 召回失败，尝试传统检索', error);
                             }
                         }
@@ -408,12 +434,21 @@ class Injector {
                                 userInput, queries.length > 0 ? queries : undefined
                             );
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
+                            if (decisionReceipt) {
+                                decisionReceipt.status = 'fallback';
+                                decisionReceipt.events = recallResult.nodes.length;
+                                decisionReceipt.detail = `本轮决策未采用，已使用普通检索，注入 ${recallResult.nodes.length} 条事件。`;
+                            }
                             Logger.info(LogModule.RAG_INJECT, '传统召回结果已应用', {
                                 events: recallResult.nodes.length,
                                 entities: recallResult.recalledEntities?.length || 0
                             });
                         }
                     } catch (error) {
+                        if (decisionReceipt) {
+                            decisionReceipt.status = 'not_applied';
+                            decisionReceipt.detail = '本轮检索失败，召回决策未应用。';
+                        }
                         Logger.error(LogModule.RAG_INJECT, 'RAG 召回失败', error);
                     }
                 }
@@ -465,6 +500,13 @@ class Injector {
                         } catch (error) {
                             Logger.warn(LogModule.RAG_INJECT, '回写 Textarea 失败', error);
                         }
+                    }
+                }
+                if (decisionReceipt) {
+                    if (targetSource === 'chat') {
+                        recallDecisionDisplay.record(chatId, lastMessage, decisionReceipt);
+                    } else {
+                        recallDecisionDisplay.recordPending(chatId, finalOutput, decisionReceipt);
                     }
                 }
                 completed = true;

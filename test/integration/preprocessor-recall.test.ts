@@ -43,6 +43,7 @@ describe('Agentic 决策与用户正文的边界', () => {
         const result = await processDecision([]);
         expect(result.success).toBe(true);
         expect(result.agenticRecalls).toEqual([]);
+        expect(result.recallDecision).toBe('{"recalls":[]}');
         expect(result.output).toBeNull();
     });
 
@@ -51,6 +52,7 @@ describe('Agentic 决策与用户正文的边界', () => {
         expect(result.agenticRecalls).toEqual([
             { id: 'evt_valid', score: 0.9, reason: '' }
         ]);
+        expect(result.recallDecision).toContain('evt_valid');
         expect(result.output).toBeNull();
     });
 
@@ -63,6 +65,7 @@ describe('Agentic 决策与用户正文的边界', () => {
     ])('畸形裁决 %j 不能被转换为有效空列表', async ({ recalls }) => {
         const result = await processDecision(recalls);
         expect(result.agenticRecalls).toBeUndefined();
+        expect(result.recallDecision).toBe(JSON.stringify({ recalls }));
         expect(result.output).toBeNull();
     });
 
@@ -70,5 +73,19 @@ describe('Agentic 决策与用户正文的边界', () => {
         const result = await processDecision([], '用户确认的正文');
         expect(result.agenticRecalls).toEqual([]);
         expect(result.output).toBe('用户确认的正文');
+    });
+
+    it('展示用户审阅后的最终决策，保留模型原始输出供日志使用', async () => {
+        const original = '{"recalls":[]}';
+        const reviewed = '{"recalls":[{"id":"evt_reviewed","score":0.8,"reason":"用户确认"}]}';
+        vi.spyOn(WorkflowEngine, 'run').mockResolvedValue({ metadata: {},
+            output: '<recall_decision>' + original + '</recall_decision>',
+            llmResponse: { content: '<recall_decision>' + original + '</recall_decision>' },
+            extractedTags: { recall_decision: reviewed } } as any);
+        const result = await preprocessor.process('本轮问题');
+        expect(result.recallDecision).toBe(reviewed);
+        expect(result.rawOutput).toContain(original);
+        expect(result.agenticRecalls?.[0].id).toBe('evt_reviewed');
+        expect(result.output).toBeNull();
     });
 });

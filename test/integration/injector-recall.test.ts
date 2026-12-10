@@ -3,11 +3,13 @@ import { injector } from '@/modules/rag/injection/Injector';
 import { retriever } from '@/modules/rag/retrieval/Retriever';
 import { preprocessor } from '@/modules/preprocessing';
 import { MacroService, TavernEventType } from '@/integrations/tavern';
+import { recallDecisionDisplay } from '@/ui/services/RecallDecisionDisplay';
 
 const handlers = new Map<string, (...args: any[]) => any>();
 let context: any;
 beforeEach(async () => {
     vi.restoreAllMocks();
+    recallDecisionDisplay.clear();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     context = {
         chatId: 'injector-A',
@@ -357,4 +359,49 @@ it('Agentic 返回前切换聊天时不能把旧事件或实体传给新聊天',
         false
     );
     expect(MacroService.refreshCacheWithNodes).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('按实际应用结果显示 Agentic 回执（accepted=%s），不改写用户正文', async accepted => {
+    const recalls = [{ id: 'event', score: 0.9, reason: '本轮需要' }];
+    enableAgentic(recalls);
+    const decision = JSON.stringify({ recalls });
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+        rawOutput: '<recall_decision>' + decision + '</recall_decision>', recallDecision: decision,
+        agenticRecalls: recalls, processingTime: 10 });
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: accepted ? [{ id: 'event' } as any] : [],
+        entries: [], agenticDecisionAccepted: accepted });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        decision, status: accepted ? 'applied' : 'fallback', events: 1,
+    }));
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('有效空决策也显示已应用回执，不误报未处理', async () => {
+    enableAgentic([]);
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+        rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: true });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        status: 'applied', events: 0, detail: expect.stringContaining('空决策'),
+    }));
+    expect(retriever.search).not.toHaveBeenCalled();
+});
+
+it.each(['edit', 'chat', 'cancel'])('过期预处理结果不能展示为当前消息回执（%s）', async change => {
+    enableAgentic([]);
+    const controller = new AbortController();
+    vi.mocked(preprocessor.process).mockImplementationOnce(async () => {
+        if (change === 'edit') {context.chat[0].mes = '新问题';}
+        else if (change === 'chat') {context.chatId = 'injector-B';}
+        else {controller.abort();}
+        return { success: true, output: null, query: null, rawOutput: '',
+            recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 };
+    });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false, signal: controller.signal }, false);
+    expect(display).not.toHaveBeenCalled();
 });

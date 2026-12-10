@@ -1,0 +1,57 @@
+#chat .engram-recall-decision {
+    box-sizing: border-box;
+    max-width: 100%;
+    margin: 10px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--SmartThemeBorderColor, #666);
+    border-radius: 8px;
+    background: var(--SmartThemeBlurTintColor, #202020);
+    color: var(--SmartThemeBodyColor, #ddd);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: normal !important;
+    overflow-wrap: anywhere;
+}
+
+#chat .engram-recall-decision summary {
+    cursor: pointer;
+    font-weight: 600;
+    line-height: 1.6;
+    white-space: normal !important;
+}
+
+#chat .engram-recall-status {
+    font-weight: 600;
+    line-height: 1.6;
+    white-space: normal !important;
+}
+
+#chat .engram-native-recall-content {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+#chat .engram-recall-decision p {
+    margin: 10px 0;
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: normal !important;
+}
+
+#chat .engram-recall-decision pre {
+    box-sizing: border-box;
+    max-width: 100%;
+    max-height: 260px;
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
+    border-radius: 5px;
+    background: rgba(0, 0, 0, 0.15);
+    color: inherit;
+    font-family: monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
+}
