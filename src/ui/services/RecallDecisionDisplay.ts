@@ -2,6 +2,11 @@ import { getCurrentChatId, getSTContext, type STMessage } from '@/integrations/t
 import { EventBus, TavernEventType } from '@/integrations/tavern/core/events';
 import { Logger } from '@/core/logger';
 import { SettingsManager } from '@/config/settings';
+import { PersistentLogStore } from '@/core/logger/PersistentLogStore';
+import { getEventSource } from '@/data/EventIdentity';
+import { DEFAULT_RECALL_CONFIG, getDefaultAPISettings } from '@/config/types/defaults';
+import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECEIPT_WIDTH,
+    normalizeRecallReceiptWidth } from '@/config/types/rag';
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
@@ -11,33 +16,76 @@ export interface RecallDecisionReceipt {
     detail: string;
 }
 
-interface DisplayRecord extends RecallDecisionReceipt {
-    id: number;
+export interface StoredRecallDecisionReceipt extends RecallDecisionReceipt {
+    id: string;
     chatId: string;
     text: string;
+    messageIndex: number;
+    signature: string;
+    timestamp: number;
+}
+
+interface DisplayRecord extends Omit<StoredRecallDecisionReceipt, 'id'> {
+    id: number;
+    key: string;
     displayFormatter?: typeof formatAsDisplayedMessage;
     regexFormatter?: typeof formatAsTavernRegexedString;
 }
 
-/** 聊天中的召回处理回执：只保存本次页面会话的展示数据，不改写消息正文。 */
-class RecallDecisionDisplay {
-    private records = new Map<STMessage, DisplayRecord>();
+const MAX_RECEIPTS = 100;
+
+/** 聊天回执独立保存在本地；恢复时验证消息及其前文，不改写消息正文。 */
+export class RecallDecisionDisplay {
+    private records = new Map<string, DisplayRecord>();
     private pending?: { chatId: string; text: string; receipt: RecallDecisionReceipt; expires: number };
     private initialized = false;
     private nextId = 0;
     private observer?: MutationObserver;
     private observedChat: Element | null = null;
+    private clearVersion = 0;
+    private invalidatedFrom = new Map<string, number>();
+    private invalidatedKeys = new Set<string>();
+    private restoring = true;
+    private signatures?: { chatId: string; inputs: string[]; hashes: string[] };
+
+    constructor(private readonly storage = new PersistentLogStore<StoredRecallDecisionReceipt>('receipt', MAX_RECEIPTS)) {
+        const version = this.clearVersion;
+        void this.storage.load(isStoredReceipt).then(saved => {
+            this.restoring = false;
+            if (version !== this.clearVersion) {return;}
+            const restored = new Map<string, DisplayRecord>();
+            for (const entry of saved.reverse()) {
+                if (this.records.has(entry.id)) {continue;}
+                const invalidated = this.invalidatedFrom.get(entry.chatId);
+                if (this.invalidatedKeys.has(entry.id) || (invalidated !== undefined && entry.messageIndex >= invalidated)) {
+                    void this.storage.remove(entry.id);
+                    continue;
+                }
+                restored.set(entry.id, { ...entry, key: entry.id, id: ++this.nextId });
+            }
+            this.records = new Map([...restored, ...this.records]);
+            this.invalidatedFrom.clear();
+            this.invalidatedKeys.clear();
+            this.trimRecords();
+            this.render();
+        });
+    }
 
     init(): void {
         if (this.initialized) {return;}
         this.initialized = true;
         for (const event of [TavernEventType.USER_MESSAGE_RENDERED, TavernEventType.MESSAGE_UPDATED,
-            TavernEventType.GENERATION_ENDED, TavernEventType.MESSAGE_DELETED, TavernEventType.MESSAGE_SWIPED]) {
+            TavernEventType.GENERATION_ENDED, TavernEventType.MESSAGE_SWIPED]) {
             EventBus.on(event, () => this.render());
         }
         EventBus.on(TavernEventType.MESSAGE_EDITED, index => {
-            const message = getSTContext()?.chat[Number(index)];
-            if (message) {this.records.delete(message);}
+            this.invalidateFrom(Number(index));
+            this.pending = undefined;
+            this.render();
+        });
+        EventBus.on(TavernEventType.MESSAGE_DELETED, index => {
+            // 酒馆可能只给出删除后的长度；无法确认时保守清除当前聊天的回执。
+            this.invalidateFrom(Number.isInteger(Number(index)) ? Number(index) : 0);
             this.pending = undefined;
             this.render();
         });
@@ -52,8 +100,14 @@ class RecallDecisionDisplay {
             this.render();
         });
         let enabled = this.isEnabled();
+        let width = this.getWidth();
         SettingsManager.subscribe(() => {
             const next = this.isEnabled();
+            const nextWidth = this.getWidth();
+            if (nextWidth !== width) {
+                width = nextWidth;
+                this.applyWidth(width);
+            }
             if (next !== enabled) {
                 enabled = next;
                 this.render();
@@ -66,13 +120,113 @@ class RecallDecisionDisplay {
         return SettingsManager.get('apiSettings')?.recallConfig?.showRecallReceipt !== false;
     }
 
+    private getWidth(): number {
+        return normalizeRecallReceiptWidth(SettingsManager.get('apiSettings')?.recallConfig?.recallReceiptWidth);
+    }
+
+    private applyWidth(width: number): void {
+        for (const element of document.querySelectorAll?.('#chat .engram-recall-decision') || []) {
+            const receipt = element as HTMLElement;
+            receipt.style.setProperty('--engram-recall-width', `${width}px`);
+            receipt.querySelector('.engram-recall-resize-handle')?.setAttribute('aria-valuenow', String(Math.round(width)));
+        }
+    }
+
+    private saveWidth(width: number): void {
+        const normalized = normalizeRecallReceiptWidth(width);
+        this.applyWidth(normalized);
+        if (normalized === this.getWidth()) {return;}
+        const api = SettingsManager.get('apiSettings') || getDefaultAPISettings();
+        SettingsManager.set('apiSettings', { ...api,
+            recallConfig: { ...(api.recallConfig || DEFAULT_RECALL_CONFIG), recallReceiptWidth: normalized } });
+    }
+
+    private addWidthControl(receipt: HTMLElement): void {
+        receipt.style.setProperty('--engram-recall-width', `${this.getWidth()}px`);
+        const handle = document.createElement('div');
+        handle.className = 'engram-recall-resize-handle';
+        handle.tabIndex = 0;
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-label', '调整召回面板宽度');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-valuemin', String(MIN_RECALL_RECEIPT_WIDTH));
+        handle.setAttribute('aria-valuemax', String(MAX_RECALL_RECEIPT_WIDTH));
+        handle.setAttribute('aria-valuenow', String(this.getWidth()));
+        handle.title = '拖动调整宽度；左右键微调；双击或 Home 恢复默认';
+        const grip = document.createElement('span');
+        grip.setAttribute('aria-hidden', 'true');
+        handle.append(grip);
+        receipt.append(handle);
+        const availableWidth = () => {
+            const parent = receipt.parentElement;
+            if (!parent) {return window.innerWidth;}
+            const style = getComputedStyle(parent);
+            return Math.max(1, parent.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0));
+        };
+        const boundedWidth = (value: number) => Math.min(availableWidth(), normalizeRecallReceiptWidth(value));
+        let drag: { pointer: number; x: number; width: number; changed: boolean } | undefined;
+        handle.addEventListener('pointerdown', event => {
+            if (event.button !== 0 || !event.isPrimary || drag) {return;}
+            event.preventDefault();
+            event.stopPropagation();
+            drag = { pointer: event.pointerId, x: event.clientX, width: receipt.getBoundingClientRect().width, changed: false };
+            receipt.classList.add('engram-recall-resizing');
+            handle.setPointerCapture(event.pointerId);
+        });
+        handle.addEventListener('pointermove', event => {
+            if (!drag || event.pointerId !== drag.pointer) {return;}
+            event.preventDefault();
+            const delta = event.clientX - drag.x;
+            if (Math.abs(delta) >= 1) {drag.changed = true;}
+            this.applyWidth(boundedWidth(drag.width + delta));
+        });
+        handle.addEventListener('pointerup', event => {
+            if (!drag || event.pointerId !== drag.pointer) {return;}
+            const changed = drag.changed;
+            drag = undefined;
+            receipt.classList.remove('engram-recall-resizing');
+            // 单击或触摸未拖动时不把手机上的收窄宽度误保存为首选值。
+            if (changed) {this.saveWidth(receipt.getBoundingClientRect().width);}
+            else {this.applyWidth(this.getWidth());}
+        });
+        const cancel = () => {
+            if (!drag) {return;}
+            drag = undefined;
+            receipt.classList.remove('engram-recall-resizing');
+            this.applyWidth(this.getWidth());
+        };
+        handle.addEventListener('pointercancel', cancel);
+        handle.addEventListener('lostpointercapture', cancel);
+        handle.addEventListener('dblclick', event => {
+            event.preventDefault();
+            this.saveWidth(DEFAULT_RECALL_RECEIPT_WIDTH);
+        });
+        handle.addEventListener('keydown', event => {
+            const delta = event.shiftKey ? 50 : 10;
+            const current = receipt.getBoundingClientRect().width;
+            const width = event.key === 'ArrowLeft' ? boundedWidth(current - delta)
+                : event.key === 'ArrowRight' ? boundedWidth(current + delta)
+                    : event.key === 'Home' ? DEFAULT_RECALL_RECEIPT_WIDTH
+                        : event.key === 'End' ? boundedWidth(availableWidth()) : undefined;
+            if (width === undefined) {return;}
+            event.preventDefault();
+            this.saveWidth(width);
+        });
+    }
+
     record(chatId: string, message: STMessage, receipt: RecallDecisionReceipt): void {
         if (!this.isEnabled()) {this.render(); return;}
-        if (getCurrentChatId() !== chatId || !message.is_user || !getSTContext()?.chat.includes(message)) {return;}
-        this.records.delete(message);
-        this.records.set(message, { ...receipt, id: ++this.nextId, chatId, text: message.mes });
-        // 与现有模型日志保持相近规模，避免历史决策在页面内无限积累。
-        while (this.records.size > 100) {this.records.delete(this.records.keys().next().value!);}
+        const chat = getSTContext()?.chat;
+        const index = chat?.indexOf(message) ?? -1;
+        if (getCurrentChatId() !== chatId || !message.is_user || !chat || index < 0) {return;}
+        const signature = this.messageSignatures(chatId, chat)[index];
+        const key = receiptKey(chatId, index, signature);
+        const saved: StoredRecallDecisionReceipt = { ...receipt, id: key, chatId, text: message.mes,
+            messageIndex: index, signature, timestamp: Date.now() };
+        this.records.delete(key);
+        this.records.set(key, { ...saved, key, id: ++this.nextId });
+        this.trimRecords();
+        void this.storage.save(saved, true);
         this.render();
     }
 
@@ -84,15 +238,63 @@ class RecallDecisionDisplay {
     }
 
     clearMessage(message: STMessage): void {
-        this.records.delete(message);
+        const chatId = getCurrentChatId();
+        const chat = getSTContext()?.chat;
+        const index = chat?.indexOf(message) ?? -1;
+        if (chatId && chat && index >= 0) {
+            // 重新处理只清除同一版本的消息；编辑和删除由事件处理范围失效。
+            const key = receiptKey(chatId, index, this.messageSignatures(chatId, chat)[index]);
+            if (this.restoring) {this.invalidatedKeys.add(key);}
+            this.records.delete(key);
+            void this.storage.remove(key);
+        }
         this.pending = undefined;
         this.render();
     }
 
     clear(): void {
+        this.clearVersion++;
         this.records.clear();
+        this.invalidatedFrom.clear();
+        this.invalidatedKeys.clear();
+        this.signatures = undefined;
         this.pending = undefined;
+        void this.storage.clear();
         this.removeDisplays();
+    }
+
+    private trimRecords(): void {
+        while (this.records.size > MAX_RECEIPTS) {this.records.delete(this.records.keys().next().value!);}
+    }
+
+    private invalidateFrom(index: number): void {
+        const chatId = getCurrentChatId();
+        if (!chatId || !Number.isInteger(index) || index < 0) {return;}
+        if (this.restoring) {
+            this.invalidatedFrom.set(chatId, Math.min(index, this.invalidatedFrom.get(chatId) ?? index));
+        }
+        for (const [key, record] of this.records) {
+            if (record.chatId === chatId && record.messageIndex >= index) {
+                this.records.delete(key);
+                void this.storage.remove(key);
+            }
+        }
+    }
+
+    private messageSignatures(chatId: string, chat: STMessage[]): string[] {
+        const previous = this.signatures;
+        const inputs: string[] = [], hashes: string[] = [];
+        let reusable = previous?.chatId === chatId;
+        for (const [index, message] of chat.entries()) {
+            const input = JSON.stringify([message.mes, message.is_user, Boolean(message.is_system),
+                message.name, message.send_date ?? null]);
+            inputs.push(input);
+            reusable = reusable && previous?.inputs[index] === input;
+            hashes.push(reusable ? previous!.hashes[index] : getEventSource('chat', [0, index + 1],
+                JSON.stringify([hashes.at(-1) || '', input])).fingerprint);
+        }
+        this.signatures = { chatId, inputs, hashes };
+        return hashes;
     }
 
     private removeDisplays(): void {
@@ -176,6 +378,17 @@ class RecallDecisionDisplay {
             }
         }
         if (!context || !chatId) {this.removeDisplays(); return;}
+        const signatures = this.messageSignatures(chatId, context.chat);
+        // 也校验没有触发编辑事件的内容变化；尚未载入的楼层不提前清理。
+        for (const [key, record] of this.records) {
+            const message = context.chat[record.messageIndex];
+            if (record.chatId === chatId && message
+                && (!message.is_user || record.text !== message.mes
+                    || key !== receiptKey(chatId, record.messageIndex, signatures[record.messageIndex]))) {
+                this.records.delete(key);
+                void this.storage.remove(key);
+            }
+        }
 
         const pending = this.pending;
         if (pending && (pending.chatId !== chatId || pending.expires < Date.now())) {this.pending = undefined;}
@@ -189,7 +402,8 @@ class RecallDecisionDisplay {
         for (const root of document.querySelectorAll?.('#chat .mes[mesid]') || []) {
             const index = Number(root.getAttribute('mesid'));
             const message = context.chat[index];
-            const record = message && this.records.get(message);
+            const key: string | undefined = message ? receiptKey(chatId, index, signatures[index]) : undefined;
+            const record: DisplayRecord | undefined = key ? this.records.get(key) : undefined;
             const existing = root.querySelector('.engram-recall-decision');
             if (!message?.is_user || !record || record.chatId !== chatId || record.text !== message.mes) {
                 existing?.remove();
@@ -237,10 +451,27 @@ class RecallDecisionDisplay {
             }
             record.displayFormatter = helper?.formatAsDisplayedMessage;
             record.regexFormatter = helper?.formatAsTavernRegexedString;
+            this.addWidthControl(receipt);
             // 放在正文节点外，原始消息文本及后续提示词保持不变。
             textElement.after(receipt);
         }
     }
+}
+
+function receiptKey(chatId: string, index: number, signature: string): string {
+    return JSON.stringify([chatId, index, signature]);
+}
+
+function isStoredReceipt(value: unknown): value is StoredRecallDecisionReceipt {
+    if (!value || typeof value !== 'object') {return false;}
+    const entry = value as StoredRecallDecisionReceipt;
+    return typeof entry.id === 'string' && typeof entry.chatId === 'string'
+        && typeof entry.signature === 'string' && /^[a-f0-9]{64}$/.test(entry.signature)
+        && Number.isInteger(entry.messageIndex) && entry.messageIndex >= 0
+        && entry.id === receiptKey(entry.chatId, entry.messageIndex, entry.signature)
+        && typeof entry.text === 'string' && typeof entry.decision === 'string' && typeof entry.detail === 'string'
+        && ['applied', 'fallback', 'not_applied'].includes(entry.status)
+        && Number.isInteger(entry.events) && entry.events >= 0 && Number.isFinite(entry.timestamp);
 }
 
 export const recallDecisionDisplay = new RecallDecisionDisplay();

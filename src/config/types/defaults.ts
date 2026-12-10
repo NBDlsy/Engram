@@ -10,6 +10,7 @@ import type { ContextSettings, LLMPreset, SamplingParameters } from './llm';
 import type { EntityExtractConfig, GlobalRegexConfig, TrimConfig } from './memory';
 import type { CustomMacro, PromptCategory, PromptTemplate, WorldbookConfig, WorldbookConfigProfile } from './prompt';
 import type { BrainRecallConfig, EmbeddingConfig, RecallConfig, RerankConfig, VectorConfig } from './rag';
+import { DEFAULT_RECALL_RECEIPT_WIDTH } from './rag';
 
 // Import prompts from original location (will be moved in Phase 7)
 // Removed: raw text imports replaced by YAML loader
@@ -84,6 +85,7 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     storyContext: { enabled: true, maxItems: 8 },
     agenticIndex: { mode: 'adaptive', maxRecords: 200, maxTokens: 6000, allowLookup: true },
     showRecallReceipt: true,
+    recallReceiptWidth: DEFAULT_RECALL_RECEIPT_WIDTH,
     useAgenticRAG: false,
     useEmbedding: true,
     useKeywordRecall: true,

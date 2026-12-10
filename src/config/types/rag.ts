@@ -119,6 +119,9 @@ export interface RecallConfig {
     /** 是否在聊天中显示召回回执；旧配置缺省开启，只控制展示。 */
     showRecallReceipt?: boolean;
 
+    /** 聊天回执的首选宽度（px）；超出消息区域时自动收窄，旧配置沿用 520px。 */
+    recallReceiptWidth?: number;
+
     /** 策略 5: 是否使用关键词召回 (0 消耗模式) */
     useKeywordRecall?: boolean;
 
@@ -174,6 +177,16 @@ export interface RecallConfig {
 }
 
 export type EmbeddingTriggerType = 'with_trim' | 'standalone' | 'manual';
+
+export const DEFAULT_RECALL_RECEIPT_WIDTH = 520;
+export const MIN_RECALL_RECEIPT_WIDTH = 200;
+export const MAX_RECALL_RECEIPT_WIDTH = 2400;
+
+export function normalizeRecallReceiptWidth(value: unknown): number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0
+        ? Math.max(MIN_RECALL_RECEIPT_WIDTH, Math.min(MAX_RECALL_RECEIPT_WIDTH, Math.round(value)))
+        : DEFAULT_RECALL_RECEIPT_WIDTH;
+}
 
 export interface EmbeddingConfig {
     /** 是否启用嵌入 */

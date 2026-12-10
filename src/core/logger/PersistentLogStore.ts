@@ -20,6 +20,7 @@ function getDatabase(): Dexie {
             recall: '++key, &id',
             model: '++key, &id',
         });
+        database.version(2).stores({ receipt: '++key, &id' });
     }
     return database;
 }
@@ -29,16 +30,16 @@ export class PersistentLogStore<T extends { id: string }> {
     private queue: Promise<void> = Promise.resolve();
     private warningReported = false;
 
-    constructor(private readonly name: 'recall' | 'model') {}
+    constructor(private readonly name: 'recall' | 'model' | 'receipt', private readonly limit = LOG_HISTORY_LIMIT) {}
 
     load(validate: (value: unknown) => value is T): Promise<T[]> {
         return this.enqueue(async () => {
-            const rows = await this.table().orderBy('key').reverse().limit(LOG_HISTORY_LIMIT).toArray();
+            const rows = await this.table().orderBy('key').reverse().limit(this.limit).toArray();
             return rows.map(row => row.value).filter(validate);
         }, []);
     }
 
-    save(value: T): Promise<void> {
+    save(value: T, moveToNewest = false): Promise<void> {
         // 在排队时取快照，后续修改或清空不影响已排队的记录。
         let snapshot: T;
         try {
@@ -51,8 +52,9 @@ export class PersistentLogStore<T extends { id: string }> {
             const table = this.table();
             await getDatabase().transaction('rw', table, async () => {
                 const existing = await table.where('id').equals(snapshot.id).first();
-                await table.put({ key: existing?.key, id: snapshot.id, value: snapshot });
-                const excess = await table.count() - LOG_HISTORY_LIMIT;
+                if (moveToNewest && existing?.key !== undefined) {await table.delete(existing.key);}
+                await table.put({ key: moveToNewest ? undefined : existing?.key, id: snapshot.id, value: snapshot });
+                const excess = await table.count() - this.limit;
                 if (excess > 0) {
                     await table.orderBy('key').limit(excess).delete();
                 }
@@ -62,6 +64,10 @@ export class PersistentLogStore<T extends { id: string }> {
 
     clear(): Promise<void> {
         return this.enqueue(() => this.table().clear(), undefined);
+    }
+
+    remove(id: string): Promise<void> {
+        return this.enqueue(async () => { await this.table().where('id').equals(id).delete(); }, undefined);
     }
 
     /** 等待当前排队的存储操作完成。 */
@@ -91,6 +97,7 @@ export class PersistentLogStore<T extends { id: string }> {
     private reportError(error: unknown): void {
         if (this.warningReported) {return;}
         this.warningReported = true;
-        Logger.warn('LogStorage', `${this.name === 'recall' ? '召回' : '模型'}日志存储失败，本页仍可查看日志`, error);
+        const label = this.name === 'receipt' ? '召回回执' : this.name === 'recall' ? '召回日志' : '模型日志';
+        Logger.warn('LogStorage', `${label}存储失败，本页仍可查看记录`, error);
     }
 }

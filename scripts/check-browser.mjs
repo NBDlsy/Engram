@@ -56,6 +56,7 @@ const server = createServer((req, res) => {
         const decisionDisplay = url.searchParams.has('decision-display');
         const decisionNative = url.searchParams.has('decision-native');
         const decisionRegexOnly = url.searchParams.has('decision-regex-only');
+        const receiptHistory = url.searchParams.has('receipt-history');
         const freshBuiltin = url.searchParams.has('fresh-builtin');
         const hostDocStyles = featureGuide && url.searchParams.has('host-doc-styles');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
@@ -87,6 +88,23 @@ const server = createServer((req, res) => {
                 extensionSettings: ${logHistory ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:model', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
+            ${receiptHistory ? `
+                // 模拟酒馆刷新后重新读取已保存消息，回执本身由生产 IndexedDB 恢复。
+                const snapshot = JSON.parse(sessionStorage.getItem('engram-receipt-fixture-' + window.__browserRun) || 'null');
+                if (snapshot) {
+                    context.chatId = snapshot.chatId;
+                    context.chat = snapshot.chat;
+                    context.extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt = snapshot.enabled;
+                    context.extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth = snapshot.width;
+                    document.getElementById('chat').replaceChildren();
+                    context.chat.forEach((message, index) => {
+                        const root = document.createElement('div'); root.className = 'mes'; root.setAttribute('mesid', index);
+                        const block = document.createElement('div'); block.className = 'mes_block';
+                        const content = document.createElement('div'); content.className = 'mes_text'; content.textContent = message.mes;
+                        block.append(content); root.append(block); document.getElementById('chat').append(root);
+                    });
+                }
+            ` : ''}
             window.SillyTavern = { getContext: () => context };
             window.toastr = { info(){}, error(){}, warning(){}, success(){} };
             window.$ = window.jQuery = () => ({ on(){}, off(){}, trigger(){} });
@@ -267,6 +285,10 @@ try {
         { name: '新安装Agentic目录预算与手动完整模式', query: '?decision-display=1&fresh-builtin=1', decisionDisplay: true, freshBuiltin: true },
         { name: '召回回执独立开关与召回执行分离', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true },
         { name: '窄屏召回回执独立开关与有效记录恢复', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, receiptControls: true, mobile: true },
+        { name: '聊天回执刷新恢复、聊天隔离及编辑失效', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, decisionNative: true, receiptHistory: true },
+        { name: '窄屏聊天回执刷新恢复、开关与消息绑定', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, decisionNative: true, receiptHistory: true, mobile: true },
+        { name: '召回面板宽度拖动、数值设置与刷新记忆', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, decisionNative: true, receiptHistory: true, receiptWidth: true },
+        { name: '窄屏召回面板宽度触摸、数值设置与刷新记忆', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, decisionNative: true, receiptHistory: true, receiptWidth: true, mobile: true },
         { name: '日志各保留30条、刷新恢复与独立清空', query: '?log-history=1', logHistory: true },
         { name: '窄屏日志各保留30条、刷新恢复与独立清空', query: '?log-history=1', logHistory: true, mobile: true },
         { name: '第三阶段跨日、兑现及编辑回放', query: '?recall=1&story=1', recall: true, story: true },
@@ -505,6 +527,150 @@ try {
                     assert.equal(await evaluate('window.__decisionCalls'), 1, '重新应用显示正则不应再次请求模型');
                 }
                 const extraCalls = scenario.receiptControls ? 1 : 0;
+                if (scenario.receiptHistory) {
+                    const readReceipts = () => evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('EngramLogs');
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const db = request.result;
+                            const read = db.transaction('receipt').objectStore('receipt').getAll();
+                            read.onsuccess = () => {db.close(); resolve(read.result.map(row => row.value)
+                                .filter(row => row.chatId === window.SillyTavern.getContext().chatId));};
+                            read.onerror = () => {db.close(); reject(read.error);};
+                        };
+                    })`);
+                    for (let attempt = 0; attempt < 50 && (await readReceipts()).length !== 1; attempt++) {await pause(100);}
+                    const saved = await readReceipts();
+                    assert.equal(saved.length, 1, '真实召回结束后应保存回执');
+                    assert.equal(saved[0].status, 'applied');
+                    const reloadReceipt = async () => {
+                        await evaluate(`(() => {
+                            const context = window.SillyTavern.getContext();
+                            sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
+                                JSON.stringify({ chatId: context.chatId, chat: context.chat,
+                                    enabled: context.extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt !== false,
+                                    width: context.extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth }));
+                            window.__beforeReceiptReload = true;
+                        })()`);
+                        await call('Page.reload', { ignoreCache: true });
+                        await waitFor(`document.readyState === 'complete' && window.__beforeReceiptReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                        await assertEntrances();
+                    };
+                    if (scenario.receiptWidth) {
+                        await evaluate(`(() => {
+                            window.__receiptWidthEvents = [];
+                            const handle = document.querySelector('.engram-recall-resize-handle');
+                            for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) {
+                                handle.addEventListener(type, event => window.__receiptWidthEvents.push({ type,
+                                    x: event.clientX, button: event.button, primary: event.isPrimary,
+                                    width: handle.parentElement.getBoundingClientRect().width,
+                                    connected: handle.isConnected, capture: handle.hasPointerCapture(event.pointerId),
+                                    setting: window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth }));
+                            }
+                        })()`);
+                        const panelWidth = () => evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').getBoundingClientRect().width`);
+                        const savedWidth = () => evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth`);
+                        const start = await evaluate(`(() => {
+                            const handle = document.querySelector('.engram-recall-resize-handle').getBoundingClientRect();
+                            return { x: handle.left + handle.width / 2, y: handle.top + handle.height / 2 };
+                        })()`);
+                        const originalWidth = await panelWidth();
+                        const delta = scenario.mobile ? -60 : 130;
+                        if (scenario.mobile) {
+                            await call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...start, id: 1 }] });
+                            await call('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: start.x + delta, y: start.y, id: 1 }] });
+                            await call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+                        } else {
+                            await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...start });
+                            await call('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', clickCount: 1 });
+                            await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x + delta, y: start.y, button: 'left', buttons: 1 });
+                            await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start.x + delta, y: start.y, button: 'left', clickCount: 1 });
+                        }
+                        await waitFor(`Math.abs(window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth - ${Math.round(originalWidth + delta)}) <= 1`);
+                        assert.ok(Math.abs(await panelWidth() - originalWidth - delta) <= 1, '拖动应立即调整宽度');
+                        assert.equal(await evaluate('window.__decisionCalls'), 1, '调整宽度不能额外调用模型');
+                        await reloadReceipt();
+                        await waitFor(`!!document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                        assert.ok(Math.abs(await panelWidth() - originalWidth - delta) <= 1, '刷新后恢复调整的宽度');
+                        assert.equal(await evaluate('window.__decisionCalls'), 0);
+                        await evaluate(`document.querySelector('.engram-recall-resize-handle').focus()`);
+                        await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+                        await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+                        assert.ok(Math.abs(await savedWidth() - Math.round(originalWidth + delta - 10)) <= 1, '方向键微调应保存');
+                        await evaluate(`document.querySelector('.engram-recall-resize-handle').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+                        assert.equal(await savedWidth(), 520, '双击恢复默认宽度');
+                        await evaluate(`document.getElementById('engram-drawer-icon').click()`);
+                        await waitFor(`!!document.querySelector('button[title="关闭扩展"]')`);
+                        await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据处理').click()`);
+                        await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
+                        await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '召回配置').click()`);
+                        await waitFor(`!!document.querySelector('[data-testid="recall-receipt-width-setting"] input')`);
+                        await evaluate(`(() => {
+                            const input = document.querySelector('[data-testid="recall-receipt-width-setting"] input');
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '700');
+                            input.dispatchEvent(new Event('input', { bubbles: true }));
+                            input.dispatchEvent(new Event('change', { bubbles: true }));
+                        })()`);
+                        await evaluate(`document.querySelector('button[title="关闭扩展"]').click()`);
+                        await waitFor(`!document.getElementById('engram-panel-root') && window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth === 700`);
+                        assert.ok(await panelWidth() <= 701, '设置输入应生效且受消息区域约束');
+                        await reloadReceipt();
+                        await waitFor(`!!document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                        assert.equal(await savedWidth(), 700);
+                        assert.ok(await evaluate(`(() => {
+                            const rect = document.querySelector('[data-testid="agentic-recall-receipt"]').getBoundingClientRect();
+                            return rect.left >= -1 && rect.right <= innerWidth + 1;
+                        })()`), '较窄屏幕自动收窄，不能横向溢出');
+                    }
+                    await reloadReceipt();
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '刷新恢复不能重新调用模型');
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 1 条事件');
+                    assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录');
+                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`));
+                    assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].mes`), '请回忆钟楼里的约定');
+                    await evaluate(`window.__originalReceiptChatId = window.SillyTavern.getContext().chatId;
+                        window.SillyTavern.getContext().chatId += '-other'`);
+                    await fireDecisionEvent('chat_id_changed');
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '相同问题不能显示到其他聊天');
+                    await evaluate(`window.SillyTavern.getContext().chatId = window.__originalReceiptChatId;
+                        window.SillyTavern.getContext().chat = structuredClone(window.SillyTavern.getContext().chat)`);
+                    await fireDecisionEvent('chat_id_changed');
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 1, '换成新消息对象也应正确恢复且不重复');
+                    await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt = false`);
+                    await fireDecisionEvent('settings_updated');
+                    await reloadReceipt();
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '关闭展示后刷新仍保持隐藏');
+                    await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt = true`);
+                    await fireDecisionEvent('settings_updated');
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-receipt"]')`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '重新开启展示不调用模型');
+                    await evaluate(`window.SillyTavern.getContext().chat[0].mes = '已编辑的问题';
+                        document.querySelector('#chat .mes_text').textContent = '已编辑的问题'`);
+                    await fireDecisionEvent('message_edited', [0]);
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '编辑后撤下旧回执');
+                    for (let attempt = 0; attempt < 50 && (await readReceipts()).length; attempt++) {await pause(100);}
+                    assert.deepEqual(await readReceipts(), [], '编辑后应清除旧回执的持久化记录');
+                    await reloadReceipt();
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '编辑后刷新不能恢复旧回执');
+                    await evaluate(`window.SillyTavern.getContext().chat[0].mes = '请回忆钟楼里的约定'`);
+                    await fireDecisionEvent('message_updated', [0]);
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '改回原文也不能复活旧处理结果');
+                    await makeQuestion('重新处理后检查删除', raw);
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    for (let attempt = 0; attempt < 50 && (await readReceipts()).length !== 1; attempt++) {await pause(100);}
+                    assert.equal((await readReceipts()).length, 1);
+                    await evaluate(`window.SillyTavern.getContext().chat = []; document.getElementById('chat').replaceChildren()`);
+                    await fireDecisionEvent('message_deleted', [0]);
+                    for (let attempt = 0; attempt < 50 && (await readReceipts()).length; attempt++) {await pause(100);}
+                    assert.deepEqual(await readReceipts(), [], '删除消息应清除对应回执');
+                    await reloadReceipt();
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"]').length`), 0, '删除后刷新不能恢复旧回执');
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 if (scenario.receiptControls) {
                     const openControls = async () => {
                         await evaluate(`document.getElementById('engram-drawer-icon').click()`);
@@ -1279,6 +1445,11 @@ try {
             failures++;
             console.error(`FAIL ${scenario.name}: ${error.message}`);
             console.error(await evaluate('JSON.stringify(window.__errors)').catch(() => '无法读取浏览器错误'));
+            if (scenario.receiptWidth) {
+                console.error(await evaluate(`JSON.stringify({ events: window.__receiptWidthEvents,
+                    width: document.querySelector('[data-testid="agentic-recall-receipt"]')?.getBoundingClientRect().width,
+                    setting: window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth })`).catch(() => '无法读取宽度状态'));
+            }
             if (scenario.memory) {
                 console.error(await evaluate('document.body.innerText').catch(() => '无法读取列表状态'));
             }

@@ -8,6 +8,7 @@ import type { RecallLogEntry } from '@/ui/views/dev-log/types';
 
 const db = new Dexie(LOG_DATABASE_NAME);
 db.version(1).stores({ recall: '++key, &id', model: '++key, &id' });
+db.version(2).stores({ receipt: '++key, &id' });
 const stores: PersistentLogStore<any>[] = [];
 
 function makeStore<T extends { id: string }>(name: 'recall' | 'model'): PersistentLogStore<T> {
