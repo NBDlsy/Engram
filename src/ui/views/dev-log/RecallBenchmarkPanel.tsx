@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Download, Play, Square, Target } from "lucide-react";
 import { ModernButton } from "@/ui/components/core/Button";
 import { Switch } from "@/ui/components/core/Switch";
@@ -8,6 +8,8 @@ import {
   type BenchmarkProgress,
   type BenchmarkReport,
 } from "@/modules/rag/benchmark/RecallBenchmark";
+import { isBenchmarkOptions, readBenchmarkOptions, readBenchmarkReport, saveBenchmarkOptions,
+  saveBenchmarkReport } from '@/modules/rag/benchmark/RecallBenchmarkStorage';
 
 const ENABLED_KEY = "engram-recall-benchmark-enabled";
 const BASELINE_KEY = "engram-recall-benchmark-baseline";
@@ -23,63 +25,23 @@ function readEnabled(): boolean {
   }
 }
 function readBaseline(): BenchmarkReport | null {
-  try {
-    const value = JSON.parse(localStorage.getItem(BASELINE_KEY) || "null");
-    if (
-      value?.version !== 1 ||
-      typeof value.dataset !== "string" ||
-      typeof value.appVersion !== "string" ||
-      typeof value.createdAt !== "string" ||
-      ![1000, 10000].includes(value.options?.count) ||
-      ![1, 2, 3, 4, 5].includes(value.options?.repetitions) ||
-      !Number.isInteger(value.options?.topK) ||
-      value.options.topK < 1 ||
-      value.options.topK > 50 ||
-      typeof value.environment?.segmenter !== "boolean" ||
-      !value.timings ||
-      !value.accuracy
-    ) {
-      return null;
-    }
-    const fields = [
-      value.options.minScore,
-      ...[
-        "generateMs",
-        "writeMs",
-        "readMs",
-        "coldMeanMs",
-        "warmMeanMs",
-        "warmP95Ms",
-        "totalMs",
-      ].map((key) => value.timings[key]),
-      ...["recallAtK", "top1", "mrr", "rejection"].map(
-        (key) => value.accuracy[key],
-      ),
-    ];
-    return fields.every(
-      (item) => typeof item === "number" && Number.isFinite(item) && item >= 0,
-    ) && value.options.minScore <= 1
-      ? (value as BenchmarkReport)
-      : null;
-  } catch {
-    return null;
-  }
+  return readBenchmarkReport(BASELINE_KEY);
 }
 
 export const RecallBenchmarkPanel: React.FC = () => {
   const [enabled, setEnabled] = useState(readEnabled);
-  const [options, setOptions] = useState<BenchmarkOptions>({
-    count: 1000,
-    repetitions: 3,
-    topK: 10,
-    minScore: 0.3,
-  });
-  const [report, setReport] = useState<BenchmarkReport | null>(null);
+  const [options, setOptions] = useState<BenchmarkOptions>(readBenchmarkOptions);
+  const [report, setReport] = useState<BenchmarkReport | null>(() => readBenchmarkReport());
   const [baseline, setBaseline] = useState(readBaseline);
   const [progress, setProgress] = useState<BenchmarkProgress | null>(null);
   const [running, setRunning] = useState(false);
   const [message, setMessage] = useState("");
   const taskRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (isBenchmarkOptions(options) && !saveBenchmarkOptions(options)) {
+      setMessage('浏览器无法保存测试参数，本页仍可测试。');
+    }
+  }, [options]);
   useLayoutEffect(
     () => () => {
       taskRef.current?.abort();
@@ -94,7 +56,7 @@ export const RecallBenchmarkPanel: React.FC = () => {
       taskRef.current?.abort();
       setReport(null);
       setProgress(null);
-    }
+    } else {setReport(readBenchmarkReport());}
     try {
       localStorage.setItem(ENABLED_KEY, String(next));
       setMessage("");
@@ -109,7 +71,6 @@ export const RecallBenchmarkPanel: React.FC = () => {
     const task = new AbortController();
     taskRef.current = task;
     setRunning(true);
-    setReport(null);
     setMessage("");
     setProgress({ completed: 0, total: 1, label: "准备测试" });
     try {
@@ -125,7 +86,8 @@ export const RecallBenchmarkPanel: React.FC = () => {
       });
       if (taskRef.current === task && !task.signal.aborted) {
         setReport(result);
-        setMessage("测试完成，临时数据已清理。");
+        setMessage(saveBenchmarkReport(result) ? '测试完成，已保存最近一次报告，临时数据已清理。'
+          : '测试完成，浏览器无法保存报告，可导出 JSON 留存。');
       }
     } catch (error) {
       if (taskRef.current === task) {
@@ -242,7 +204,7 @@ export const RecallBenchmarkPanel: React.FC = () => {
             启用本地基准测试
           </label>
           <p className="text-xs text-muted-foreground mt-2">
-            开关仅保存在当前浏览器，默认关闭。启用后手动开始；关闭或离开此页会停止当前测试。
+            默认关闭，启用后手动开始；测试参数和最近一次成功报告自动保存在本浏览器，关闭或离页会停止当前测试。
           </p>
         </div>
         <Switch
@@ -401,7 +363,7 @@ export const RecallBenchmarkPanel: React.FC = () => {
           <p className="text-xs text-muted-foreground break-words">
             {report.options.count.toLocaleString()} 条记忆 ·{" "}
             {report.queries.length} 个标注问题 · 数据集 {report.dataset} ·
-            Engram {report.appVersion}
+            Engram {report.appVersion} · 最近一次成功测试：{new Date(report.createdAt).toLocaleString('zh-CN')}
           </p>
           {baseline && (
             <p className="text-xs text-muted-foreground">

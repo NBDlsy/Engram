@@ -3,6 +3,9 @@ import type { EntityNode, EventNode } from '@/data/types/graph';
 import { findDuplicateEventIds } from '@/data/EventIdentity';
 import { embeddingService } from '@/modules/rag/embedding/EmbeddingService';
 import { brainRecallCache } from '@/modules/rag/retrieval/BrainRecallCache';
+import { getCurrentChatId } from '@/integrations/tavern/core/context';
+import { tryGetDbForChat } from '@/data/db';
+import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
 import { getCurrentDb, useMemoryStore } from '@/state/memoryStore';
 import { notificationService } from '@/ui/services/NotificationService';
 import { filterEntities, filterEvents, groupEntities, groupEvents } from '@/ui/views/memory-stream/utils/streamProcessors';
@@ -89,7 +92,14 @@ export function useMemoryStream(initialTab: ViewTab = 'list') {
     const loadEvents = useCallback(async () => {
         setIsLoading(true);
         try {
+            const chatId = getCurrentChatId();
             const allEvents = await store.getAllEvents();
+            const db = chatId && tryGetDbForChat(chatId);
+            if (db && SettingsManager.get('apiSettings')?.recallConfig?.brainRecall?.enabled) {
+                await brainRecallCache.prepare(chatId!, (await recallCorpusCache.read(db)).corpus,
+                    () => getCurrentChatId() === chatId);
+            }
+            if (getCurrentChatId() !== chatId) {return;}
             setEvents(allEvents.toSorted((a, b) => a.timestamp - b.timestamp));
 
             const snapshot = brainRecallCache.getShortTermSnapshot();

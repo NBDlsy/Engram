@@ -59,6 +59,8 @@ export const createCoreSlice: StateCreator<any, [], [], CoreState> = (set, get) 
                 await db.entities.clear();
                 await db.meta.clear();
             });
+            const { brainRecallCache } = await import('@/modules/rag/retrieval/BrainRecallCache');
+            await brainRecallCache.removeChat(db.name.slice('Engram_'.length));
             set({
                 lastSummarizedFloor: 0,
                 recentEvents: []

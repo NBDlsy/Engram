@@ -102,6 +102,7 @@ vi.mock('@/config/settings', () => ({
 
 describe('RetrievalWorkflow Data Flow Integration POC', () => {
     it('should complete the RAG workflow pipeline successfully (Vector -> Rerank -> Brain -> Log)', async () => {
+        vi.mocked(window.SillyTavern.getContext).mockReturnValue({ chatId: 'test-chat-id', chat: [] });
         const workflow = createRetrievalWorkflow();
 
         // Mock default RAG config

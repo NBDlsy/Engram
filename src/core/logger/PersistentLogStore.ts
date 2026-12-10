@@ -21,6 +21,7 @@ function getDatabase(): Dexie {
             model: '++key, &id',
         });
         database.version(2).stores({ receipt: '++key, &id' });
+        database.version(3).stores({ brain: '++key, &id' });
     }
     return database;
 }
@@ -30,7 +31,14 @@ export class PersistentLogStore<T extends { id: string }> {
     private queue: Promise<void> = Promise.resolve();
     private warningReported = false;
 
-    constructor(private readonly name: 'recall' | 'model' | 'receipt', private readonly limit = LOG_HISTORY_LIMIT) {}
+    constructor(private readonly name: 'recall' | 'model' | 'receipt' | 'brain', private readonly limit = LOG_HISTORY_LIMIT) {}
+
+    get(id: string, validate: (value: unknown) => value is T): Promise<T | undefined> {
+        return this.enqueue(async () => {
+            const row = await this.table().where('id').equals(id).first();
+            return row && validate(row.value) ? row.value : undefined;
+        }, undefined);
+    }
 
     load(validate: (value: unknown) => value is T): Promise<T[]> {
         return this.enqueue(async () => {
@@ -97,7 +105,7 @@ export class PersistentLogStore<T extends { id: string }> {
     private reportError(error: unknown): void {
         if (this.warningReported) {return;}
         this.warningReported = true;
-        const label = this.name === 'receipt' ? '召回回执' : this.name === 'recall' ? '召回日志' : '模型日志';
+        const label = this.name === 'brain' ? '类脑状态' : this.name === 'receipt' ? '召回回执' : this.name === 'recall' ? '召回日志' : '模型日志';
         Logger.warn('LogStorage', `${label}存储失败，本页仍可查看记录`, error);
     }
 }

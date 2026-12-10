@@ -57,6 +57,7 @@ const server = createServer((req, res) => {
         const decisionNative = url.searchParams.has('decision-native');
         const decisionRegexOnly = url.searchParams.has('decision-regex-only');
         const receiptHistory = url.searchParams.has('receipt-history');
+        const brainState = url.searchParams.has('brain-state');
         const freshBuiltin = url.searchParams.has('fresh-builtin');
         const hostDocStyles = featureGuide && url.searchParams.has('host-doc-styles');
         const base = url.searchParams.has('cached') ? cachedAssetBase : assetBase;
@@ -85,10 +86,10 @@ const server = createServer((req, res) => {
             }, once(){}, off(){}, removeListener(){}, emit(){}, makeLast(){}, makeFirst(){} };
             const context = {
                 chat: ${decisionDisplay ? "[{ name: 'User', is_user: true, mes: '本轮用户问题' }]" : '[]'}, characters: [], characterId: null, chatId: ${decisionDisplay ? JSON.stringify('browser-decision-' + url.searchParams.get('run')) : sync ? JSON.stringify('browser-sync-' + url.searchParams.get('run')) : databaseExport ? JSON.stringify('browser-export-' + url.searchParams.get('run')) : recall ? JSON.stringify('browser-recall-' + url.searchParams.get('run')) : memory ? "'browser-dedup'" : 'null'}, name1: 'User', name2: 'Character',
-                extensionSettings: ${logHistory ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:model', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
+                extensionSettings: ${logHistory ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:model', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : decisionDisplay ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'memory', globalPreviewEnabled: false, preprocessingConfig: { enabled: true, autoTrigger: true, preview: false, templateId: freshBuiltin ? 'builtin_agentic_recall' : 'browser-decision-template' }, apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: true, usePreprocessing: true, storyContext: { enabled: false }, ...(brainState ? { brainRecall: { enabled: true, workingLimit: 10, shortTermLimit: 35, eventWorkingLimit: 8, entityWorkingLimit: 2, reinforceFactor: 0.2, decayRate: 0.08, evictionThreshold: 0.25, contextSwitchThreshold: 0.4, gateThreshold: 0.6, maxDamping: 0.1, sigmoidTemperature: 0.15, boredomThreshold: 5, boredomPenalty: 0.1, mmrThreshold: 0.85, newcomerBoost: 0.2 } } : {}), ...(freshBuiltin ? { agenticIndex: { mode: 'adaptive', maxRecords: 3, maxTokens: 6000, allowLookup: true } } : {}) }, promptTemplates: freshBuiltin ? [] : [{ id: 'browser-decision-template', name: 'Browser decision', category: 'preprocessing', enabled: true, systemPrompt: 'Choose relevant event IDs.', userPromptTemplate: '{{userInput}}', injectionMode: 'append' }] }, syncConfig: { enabled: false } } }) : featureGuide ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'docs:features', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : benchmark ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'devlog:benchmark', apiSettings: { enableAnimations: false }, syncConfig: { enabled: false } } }) : recall ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'processing', apiSettings: { enableAnimations: false, recallConfig: { enabled: true, useEmbedding: false, useRerank: false, useKeywordRecall: true, useAgenticRAG: false, usePreprocessing: false } } } }) : sync || databaseExport ? JSON.stringify({ engram: { hasSeenWelcome: true, lastReadVersion: manifest.version, lastOpenedTab: 'settings', apiSettings: { enableAnimations: false }, syncConfig: { enabled: sync, autoSync: false } } }) : memory ? "{ engram: { hasSeenWelcome: true, lastOpenedTab: 'memory' } }" : '{}'}, eventSource, event_types: {}, saveSettingsDebounced(){},
                 getRequestHeaders(){return {'Content-Type': 'application/json'};}
             };
-            ${receiptHistory ? `
+            ${receiptHistory || brainState ? `
                 // 模拟酒馆刷新后重新读取已保存消息，回执本身由生产 IndexedDB 恢复。
                 const snapshot = JSON.parse(sessionStorage.getItem('engram-receipt-fixture-' + window.__browserRun) || 'null');
                 if (snapshot) {
@@ -295,6 +296,10 @@ try {
         { name: '窄屏第三阶段状态设置与换回复回放', query: '?recall=1&story=1', recall: true, story: true, mobile: true },
         { name: '独立基准测试开关、实测、导出及停止', query: '?benchmark=1', benchmark: true },
         { name: '窄屏基准测试与离页停止', query: '?benchmark=1', benchmark: true, mobile: true },
+        { name: '基准最近报告与参数刷新恢复', query: '?benchmark=1', benchmark: true, benchmarkHistory: true },
+        { name: '窄屏基准最近报告与参数刷新恢复', query: '?benchmark=1', benchmark: true, benchmarkHistory: true, mobile: true },
+        { name: '类脑聊天隔离、刷新恢复及编辑失效', query: '?decision-display=1&brain-state=1', decisionDisplay: true, brainState: true },
+        { name: '窄屏类脑聊天隔离、刷新恢复及编辑失效', query: '?decision-display=1&brain-state=1', decisionDisplay: true, brainState: true, mobile: true },
     ].filter(scenario => !process.env.ENGRAM_BROWSER_SCENARIO || scenario.name.includes(process.env.ENGRAM_BROWSER_SCENARIO));
     let failures = 0;
     for (const [index, scenario] of scenarios.entries()) {
@@ -321,6 +326,7 @@ try {
             }
             if (scenario.benchmark) {
                 await evaluate(`localStorage.removeItem('engram-recall-benchmark-enabled'); localStorage.removeItem('engram-recall-benchmark-baseline')`);
+                await evaluate(`localStorage.removeItem('engram-recall-benchmark-options'); localStorage.removeItem('engram-recall-benchmark-last-report')`);
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
@@ -427,9 +433,11 @@ try {
                     request.onerror = () => reject(request.error);
                     request.onsuccess = () => {
                         const db = request.result;
-                        const tx = db.transaction('events', 'readwrite');
+                        const tx = db.transaction(${scenario.brainState ? "['events', 'entities']" : "'events'"}, 'readwrite');
                         tx.objectStore('events').put({ id: 'receipt-event', summary: '钟楼里的旧约定', timestamp: 1,
                             level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                        ${scenario.brainState ? `tx.objectStore('entities').put({ id: 'brain-entity', name: 'Alice', type: 'char', aliases: [],
+                            profile: { identity: 'A 的人物' }, description: 'Alice 的设定', is_archived: false, last_updated_at: 1 });` : ''}
                         ${scenario.freshBuiltin ? `for (let index = 0; index < 40; index++) {
                             tx.objectStore('events').put({ id: 'directory-' + index, summary: '普通交谈 ' + index, timestamp: index + 2,
                                 level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
@@ -456,6 +464,112 @@ try {
                     await fireDecisionEvent('user_message_rendered', [0]);
                     await fireDecisionEvent('GENERATION_AFTER_COMMANDS', ['normal', { automatic_trigger: false }, false]);
                 };
+                if (scenario.brainState) {
+                    const raw = '<recall_decision>{"recalls":[{"id":"receipt-event","score":0.9,"reason":"相关"}]}</recall_decision>';
+                    const readBrain = () => evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('EngramLogs');
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const db = request.result;
+                            const read = db.transaction('brain').objectStore('brain').index('id').get(window.SillyTavern.getContext().chatId);
+                            read.onsuccess = () => {db.close(); resolve(read.result?.value || null);};
+                            read.onerror = () => {db.close(); reject(read.error);};
+                        };
+                    })`);
+                    const appendQuestion = async text => {
+                        await pause(1100);
+                        const index = await evaluate(`(() => {
+                            const context = window.SillyTavern.getContext();
+                            context.chat.push({ name: 'Character', is_user: false, mes: 'Alice 的上轮回复' },
+                                { name: 'User', is_user: true, mes: ${JSON.stringify(text)} });
+                            for (let index = context.chat.length - 2; index < context.chat.length; index++) {
+                                const root = document.createElement('div'); root.className = 'mes'; root.setAttribute('mesid', index);
+                                const block = document.createElement('div'); block.className = 'mes_block';
+                                const content = document.createElement('div'); content.className = 'mes_text'; content.textContent = context.chat[index].mes;
+                                block.append(content); root.append(block); document.getElementById('chat').append(root);
+                            }
+                            window.__decisionOutput = ${JSON.stringify(raw)};
+                            return context.chat.length - 1;
+                        })()`);
+                        await fireDecisionEvent('user_message_rendered', [index]);
+                        await fireDecisionEvent('GENERATION_AFTER_COMMANDS', ['normal', { automatic_trigger: false }, false]);
+                        await waitFor(`document.querySelector('#chat .mes[mesid="${index}"] [data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    };
+                    await makeQuestion('Alice 第一轮的钟楼约定', raw);
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    const first = await readBrain();
+                    assert.equal(first.round, 1);
+                    assert.equal(first.slots.find(slot => slot.id === 'brain-entity').recallCount, 1);
+                    assert.ok(first.slots.every(slot => !slot.embeddingVector));
+                    await evaluate(`(() => {
+                        const context = window.SillyTavern.getContext();
+                        sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
+                            JSON.stringify({ chatId: context.chatId, chat: context.chat, enabled: true }));
+                        window.__beforeBrainReload = true;
+                    })()`);
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeBrainReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                    await assertEntrances();
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '刷新恢复类脑不调用模型');
+                    await appendQuestion('Alice 第二轮继续钟楼约定');
+                    assert.equal((await readBrain()).round, 2);
+                    assert.equal((await readBrain()).slots.find(slot => slot.id === 'brain-entity').recallCount, 2);
+                    await evaluate(`(() => {
+                        const context = window.SillyTavern.getContext();
+                        window.__brainA = { chatId: context.chatId, chat: structuredClone(context.chat) };
+                        context.chatId += '-B'; context.chat = structuredClone(context.chat);
+                    })()`);
+                    await fireDecisionEvent('chat_id_changed');
+                    await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'Engram_' + window.SillyTavern.getContext().chatId))`);
+                    await evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const db = request.result; const tx = db.transaction(['events', 'entities'], 'readwrite');
+                            tx.objectStore('events').put({ id: 'receipt-event', summary: 'B 的旧约定', timestamp: 1,
+                                level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                            tx.objectStore('entities').put({ id: 'brain-entity', name: 'Alice', type: 'char', aliases: [],
+                                profile: { identity: 'B 的人物' }, description: 'Alice 的另一份设定', is_archived: false, last_updated_at: 1 });
+                            tx.oncomplete = () => {db.close(); resolve(true);}; tx.onerror = () => {db.close(); reject(tx.error);};
+                        };
+                    })`);
+                    await appendQuestion('Alice 在 B 聊天的约定');
+                    assert.equal((await readBrain()).round, 1, 'B 聊天不能继承 A 的轮次');
+                    assert.equal((await readBrain()).slots.find(slot => slot.id === 'brain-entity').recallCount, 1, '相同 ID 的计数也独立');
+                    await evaluate(`window.SillyTavern.getContext().chatId = window.__brainA.chatId;
+                        window.SillyTavern.getContext().chat = structuredClone(window.__brainA.chat);
+                        document.querySelectorAll('#chat .mes').forEach(root => {if (Number(root.getAttribute('mesid')) >= window.__brainA.chat.length) {root.remove();}})`);
+                    await fireDecisionEvent('chat_id_changed');
+                    await appendQuestion('Alice 回到 A 聊天继续');
+                    assert.equal((await readBrain()).round, 3);
+                    assert.equal((await readBrain()).slots.find(slot => slot.id === 'brain-entity').recallCount, 3);
+                    const mutateEntity = action => evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const db = request.result; const tx = db.transaction(['entities', 'meta'], 'readwrite'); const table = tx.objectStore('entities');
+                            // 模拟应用写入时同步提交的内容版本，使已有快照识别到编辑或删除。
+                            tx.objectStore('meta').put({ key: 'syncRevision', value: 'brain-edit-' + Date.now() + '-' + Math.random() });
+                            tx.objectStore('meta').put({ key: 'lastModified', value: Date.now() });
+                            ${action === 'delete' ? "table.delete('brain-entity');" : "const read = table.get('brain-entity'); read.onsuccess = () => table.put({ ...read.result, profile: { identity: '已经编辑' } });"}
+                            tx.oncomplete = () => {db.close(); resolve(true);}; tx.onerror = () => {db.close(); reject(tx.error);};
+                        };
+                    })`);
+                    await mutateEntity('edit');
+                    await appendQuestion('Alice 的设定编辑以后');
+                    assert.equal((await readBrain()).round, 4);
+                    assert.equal((await readBrain()).slots.find(slot => slot.id === 'brain-entity').recallCount, 1, '编辑设定只清除对应槽位的旧强化');
+                    await evaluate(`window.SillyTavern.getContext().chat[1].mes = '换回复后的内容'`);
+                    await fireDecisionEvent('message_swiped', [1]);
+                    await appendQuestion('Alice 换回复后的下一轮');
+                    assert.equal((await readBrain()).round, 1, '已处理消息改变时重置当前聊天的状态');
+                    await mutateEntity('delete');
+                    await appendQuestion('Alice 被删除后的下一轮');
+                    assert.equal((await readBrain()).slots.length, 0, '删除的实体不能由旧类脑槽位恢复');
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 const raw = '<recall_decision>' + JSON.stringify({ recalls: [{ id: 'receipt-event', score: 0.9,
                     reason: '<img src=x onerror="window.__decisionHtmlExecuted=true">' }] }) + '</recall_decision>';
                 await makeQuestion('请回忆钟楼里的约定', raw);
@@ -796,6 +910,46 @@ try {
                 assert.equal(report.options.count, 1000); assert.equal(report.options.repetitions, 1);
                 assert.equal(report.engine, 'keyword-index-1'); assert.ok(report.timings.indexBuildMs >= 0);
                 assert.ok(report.queries.find(query => query.id === 'summary').candidateCount < 100);
+                if (scenario.benchmarkHistory) {
+                    const saved = await evaluate(`JSON.parse(localStorage.getItem('engram-recall-benchmark-last-report'))`);
+                    assert.deepEqual(saved, report, '成功报告自动保存，与对比基线互不影响');
+                    for (const [label, value, key] of [['测试记忆规模', '10000', 'count'], ['重复查询次数', '2', 'repetitions'],
+                        ['测试 TopK', '7', 'topK'], ['测试相关性阈值', '0.25', 'minScore']]) {
+                        await evaluate(`(() => {
+                            const field = document.querySelector('[aria-label="' + ${JSON.stringify(label)} + '"]');
+                            const prototype = field.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+                            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, ${JSON.stringify(value)});
+                            field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+                        })()`);
+                        await waitFor(`JSON.parse(localStorage.getItem('engram-recall-benchmark-options'))?.[${JSON.stringify(key)}] === ${Number(value)}`);
+                    }
+                    await waitFor(`JSON.parse(localStorage.getItem('engram-recall-benchmark-options'))?.topK === 7`);
+                    await evaluate('window.__beforeBenchmarkReload = true');
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeBenchmarkReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                    await assertEntrances();
+                    await evaluate(`document.getElementById('engram-drawer-icon').click()`);
+                    await waitFor(`!!document.querySelector('[data-testid="recall-benchmark-result"]')`);
+                    assert.equal(await evaluate(`document.querySelector('[aria-label="测试记忆规模"]').value`), '10000');
+                    assert.equal(await evaluate(`document.querySelector('[aria-label="重复查询次数"]').value`), '2');
+                    assert.equal(await evaluate(`document.querySelector('[aria-label="测试 TopK"]').value`), '7');
+                    assert.equal(await evaluate(`document.querySelector('[aria-label="测试相关性阈值"]').value`), '0.25');
+                    assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('engram-recall-benchmark-last-report'))`), saved);
+                    assert.deepEqual(await temporaryDatabases(), [], '恢复结果不自动生成数据或运行测试');
+                    await clickBenchmark('开始基准测试');
+                    await waitFor(`!!document.querySelector('[aria-label="基准测试进度"]')`);
+                    await clickBenchmark('停止测试');
+                    await waitFor(`document.body.innerText.includes('测试已停止')`);
+                    assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('engram-recall-benchmark-last-report'))`), saved, '停止不覆盖上次成功报告');
+                    await evaluate(`document.getElementById('engram-recall-benchmark-toggle').click()`);
+                    await waitFor(`!!document.querySelector('[data-testid="recall-benchmark-disabled"]')`);
+                    await evaluate(`document.getElementById('engram-recall-benchmark-toggle').click()`);
+                    await waitFor(`!!document.querySelector('[data-testid="recall-benchmark-result"]')`);
+                    assert.deepEqual(await temporaryDatabases(), []);
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 assert.ok(await evaluate(`document.body.innerText.includes('倒排索引构建耗时')`));
                 assert.ok(report.accuracy.recallAtK > 0.8); assert.equal(report.accuracy.rejection, 1);
                 assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-testid="recall-benchmark-panel"] select, [data-testid="recall-benchmark-panel"] input')).every(field => {

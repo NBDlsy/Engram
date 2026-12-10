@@ -8,6 +8,8 @@ import { EjsProcessor } from './ejsProcessor';
 import { getCurrentChatId } from '../core/context';
 import { storyContextService } from '@/modules/memory/StoryContextService';
 import { clearAgenticDirectoryCache } from '@/modules/rag/retrieval/AgenticDirectory';
+import { tryGetDbForChat } from '@/data/db';
+import { recallCorpusCache } from '@/modules/rag/retrieval/RecallCorpusCache';
 
 declare global {
     interface Window {
@@ -298,7 +300,14 @@ export class MacroService {
             try {
                 // 动态导入避免循环依赖
                 const { brainRecallCache } = await import('@/modules/rag/retrieval/BrainRecallCache');
-                const snapshot = brainRecallCache.getShortTermSnapshot();
+                const enabled = SettingsManager.get('apiSettings')?.recallConfig?.brainRecall?.enabled === true;
+                const db = chatId && tryGetDbForChat(chatId);
+                if (enabled && db && storyOptions?.persist !== false
+                    && (effectiveRecalledIds === undefined || effectiveEntityIds === undefined)) {
+                    await brainRecallCache.prepare(chatId!, (await recallCorpusCache.read(db)).corpus, isCurrent);
+                    if (!isCurrent()) {return;}
+                }
+                const snapshot = enabled ? brainRecallCache.getShortTermSnapshot() : [];
 
                 if (effectiveRecalledIds === undefined && snapshot.length > 0) {
                     effectiveRecalledIds = snapshot

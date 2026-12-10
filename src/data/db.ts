@@ -349,6 +349,8 @@ export function tryGetDbForChat(chatId: string): ChatDatabase | null {
  */
 export async function deleteDatabase(chatId: string): Promise<void> {
     await syncService.cancelSync(chatId, true);
+    const { brainRecallCache } = await import('@/modules/rag/retrieval/BrainRecallCache');
+    await brainRecallCache.removeChat(chatId);
     closeDb(chatId);
     await Dexie.delete(`Engram_${chatId}`);
     Logger.info(MODULE, `Deleted database for chat: ${chatId}`);

@@ -30,7 +30,8 @@ export class BrainRecallStep implements IStep {
 
         const chatId = getCurrentChatId();
         const db = tryGetDbForChat(chatId || '');
-        const allEntities = db ? (await recallCorpusCache.read(db)).corpus.entities : [];
+        const corpus = db ? (await recallCorpusCache.read(db)).corpus : undefined;
+        const allEntities = corpus?.entities || [];
         WorkflowEngine.assertActive(context);
         const entityMap = new Map(allEntities.map(e => [e.id, e]));
         const agentic = context.data.agenticDecisionAccepted === true || context.input?.mode === 'agentic';
@@ -38,11 +39,13 @@ export class BrainRecallStep implements IStep {
         const protectedEventIds = new Set(protectedEvents.map(candidate => candidate.id));
         const protectedEntityIds = new Set(keywordEntityIds.filter(candidate => entityMap.get(candidate.id)?.is_locked).map(candidate => candidate.id));
 
-        if (brainConfig.enabled && !context.input?.isManualTest) {
+        if (brainConfig.enabled && !context.input?.isManualTest && chatId && corpus) {
+            await brainRecallCache.prepare(chatId, corpus, () => {WorkflowEngine.assertActive(context); return true;});
+            WorkflowEngine.assertActive(context);
             brainRecallCache.setConfig(brainConfig);
             brainRecallCache.nextRound();
             // 已入选的保护记录直通，释放其旧缓存槽位，类脑只竞争普通候选。
-            [...protectedEventIds, ...protectedEntityIds].forEach(id => brainRecallCache.forget(id));
+            [...protectedEventIds, ...protectedEntityIds].forEach(id => brainRecallCache.forget(id, false));
 
             // 1. 转换实体候选并投入类脑系统更新强度
             const entityCandidates: RecallCandidate[] = keywordEntityIds
@@ -129,6 +132,8 @@ export class BrainRecallStep implements IStep {
                 });
 
             context.data.recalledEntities = recalledEntities;
+            await brainRecallCache.persist(chatId, () => {WorkflowEngine.assertActive(context); return true;});
+            WorkflowEngine.assertActive(context);
 
             Logger.debug(LogModule.RAG_INJECT, '类脑召回已应用', {
                 entityOutput: recalledEntities.length,
