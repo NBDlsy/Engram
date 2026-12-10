@@ -1,8 +1,10 @@
 import type { PreprocessingConfig, RegexRule } from '@/config/types/data_processing';
+import { DEFAULT_REGEX_RULES } from '@/config/types/data_processing';
 import type { EngramAPISettings } from '@/config/types/defaults';
 import { getBuiltInTemplateById } from '@/config/types/defaults';
 import type { PromptCategory, PromptTemplate } from '@/config/types/prompt';
 import { Logger } from '@/core/logger';
+import { EventBus, TavernEventType } from '@/integrations/tavern/core/events';
 
 const DEFAULT_SYNC_WARNING_THRESHOLD_MB = 15;
 
@@ -24,6 +26,7 @@ export interface EngramSettings {
     globalPreviewEnabled: boolean; // 是否启用全局预览预览 (V1.4.7)
     trimmerConfig: Partial<any>; // 精简器配置
     regexRules: RegexRule[]; // 正则清洗规则列表
+    regexRulesConfigured?: boolean; // 区分首次默认规则与用户明确保存的空列表
     apiSettings: EngramAPISettings | null; // API 配置（LLM 预设、向量化、重排序等）
     preprocessingConfig: PreprocessingConfig | null; // 输入预处理配置
     linkedDeletion: {
@@ -108,6 +111,7 @@ const defaultSettings: EngramSettings = Object.freeze({
 export class SettingsManager {
     private static readonly EXTENSION_NAME = 'engram';
     private static listeners = new Set<() => void>();
+    private static registeredContextSources = new WeakSet<object>();
 
     /**
      * 订阅设置变更事件
@@ -115,6 +119,7 @@ export class SettingsManager {
      * @returns 取消订阅的函数
      */
     public static subscribe(listener: () => void): () => void {
+        this.bindContextEvents();
         this.listeners.add(listener);
         return () => {
             this.listeners.delete(listener);
@@ -138,11 +143,23 @@ export class SettingsManager {
         return window.SillyTavern?.getContext?.();
     }
 
+    private static bindContextEvents(): void {
+        const source = this.getContext()?.eventSource;
+        if (!source?.on || this.registeredContextSources.has(source)) {return;}
+        // 宿主重建事件源时重新订阅；旧事件源回调只在它仍属于当前宿主时生效。
+        this.registeredContextSources.add(source);
+        [TavernEventType.SETTINGS_LOADED, TavernEventType.SETTINGS_LOADED_AFTER,
+            TavernEventType.EXTENSION_SETTINGS_LOADED, 'settings_updated'].forEach(event => EventBus.on(event, () => {
+                if (this.getContext()?.eventSource === source) {this.initSettings();}
+            }));
+    }
+
     /**
      * 获取扩展设置对象
      * 如果不存在则创建
      */
     public static getSettings(): EngramSettings {
+        this.bindContextEvents();
         const context = this.getContext();
         if (!context?.extensionSettings) {
             Logger.warn('SettingsManager', 'SillyTavern context.extensionSettings not available');
@@ -169,6 +186,7 @@ export class SettingsManager {
      * 确保所有必需的字段都存在
      */
     public static initSettings(): void {
+        this.bindContextEvents();
         const context = this.getContext();
         if (!context?.extensionSettings) {
             Logger.warn('SettingsManager', 'Cannot init settings: context not available');
@@ -194,6 +212,8 @@ export class SettingsManager {
             }
         }
 
+        // 即使字段齐全，也需要将宿主后来加载的账号配置通知给已挂载的界面。
+        this.notifyListeners();
         if (shouldSave) {
             this.save();
         }
@@ -320,11 +340,18 @@ export class SettingsManager {
         return this.get('regexRules') || [];
     }
 
+    /** 保留原始读取接口；界面和处理器使用确认过的规则或兼容默认值。 */
+    public static getEffectiveRegexRules(): RegexRule[] {
+        const rules = this.getRegexRules();
+        return rules.length || this.get('regexRulesConfigured') ? rules : [...DEFAULT_REGEX_RULES];
+    }
+
     /**
      * 设置正则规则列表
      * @param rules 规则数组
      */
     public static setRegexRules(rules: RegexRule[]): void {
+        this.getSettings().regexRulesConfigured = true;
         this.set('regexRules', rules);
     }
 

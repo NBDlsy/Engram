@@ -5,7 +5,8 @@
 import { SettingsManager } from '@/config/settings';
 import type { EngramAPISettings, LLMPreset, PromptTemplate } from '@/config/types/defaults';
 import { createDefaultLLMPreset, getBuiltInPromptTemplates, getDefaultAPISettings } from '@/config/types/defaults';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSettingsDraft } from './useSettingsDraft';
 
 export interface UseLLMPresetsReturn {
     llmPresets: LLMPreset[];
@@ -61,35 +62,27 @@ function mergePromptTemplates(
 }
 
 export function useLLMPresets(): UseLLMPresetsReturn {
-    const [settings, setSettings] = useState<EngramAPISettings>(getDefaultAPISettings);
+    const defaults = useMemo(getDefaultAPISettings, []);
+    const { settings, updateSettings: setSettings, saveSettings, hasChanges } = useSettingsDraft(() => {
+        const saved = SettingsManager.get('apiSettings');
+        return {
+            llmPresets: saved?.llmPresets?.length ? saved.llmPresets : defaults.llmPresets,
+            promptTemplates: mergePromptTemplates(defaults.promptTemplates, saved?.promptTemplates || []),
+            selectedPresetId: saved?.selectedPresetId || defaults.selectedPresetId,
+        };
+    }, value => SettingsManager.set('apiSettings', { ...SettingsManager.get('apiSettings'), ...value } as EngramAPISettings));
     const [editingPreset, setEditingPreset] = useState<LLMPreset | null>(null);
     const [editingTemplate, setEditingTemplate] = useState<PromptTemplate | null>(null);
-    const [hasChanges, setHasChanges] = useState(false);
-
-    // 加载配置
     useEffect(() => {
-        const savedAPISettings = SettingsManager.get('apiSettings');
-        if (savedAPISettings) {
-            const defaultSettings = getDefaultAPISettings();
-            setSettings({
-                ...defaultSettings,
-                ...savedAPISettings,
-                llmPresets: savedAPISettings.llmPresets?.length > 0
-                    ? savedAPISettings.llmPresets
-                    : defaultSettings.llmPresets,
-                promptTemplates: mergePromptTemplates(
-                    defaultSettings.promptTemplates,
-                    savedAPISettings.promptTemplates || []
-                ),
-                selectedPresetId: savedAPISettings.selectedPresetId || defaultSettings.selectedPresetId,
-            });
-        }
-    }, []);
+        setEditingPreset(current => current ? settings.llmPresets.find(item => item.id === current.id) || null : null);
+    }, [settings.llmPresets]);
+    useEffect(() => {
+        setEditingTemplate(current => current ? settings.promptTemplates.find(item => item.id === current.id) || null : null);
+    }, [settings.promptTemplates]);
 
     const selectPreset = useCallback((preset: LLMPreset) => {
         setSettings(prev => ({ ...prev, selectedPresetId: preset.id }));
         setEditingPreset(preset);
-        setHasChanges(true);
     }, []);
 
     const addPreset = useCallback(() => {
@@ -101,7 +94,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             selectedPresetId: newPreset.id,
         }));
         setEditingPreset(newPreset);
-        setHasChanges(true);
     }, [settings.llmPresets.length]);
 
     const updatePreset = useCallback((updated: LLMPreset) => {
@@ -110,7 +102,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             llmPresets: prev.llmPresets.map(p => p.id === updated.id ? updated : p),
         }));
         setEditingPreset(updated);
-        setHasChanges(true);
     }, []);
 
     const copyPreset = useCallback((preset: LLMPreset) => {
@@ -123,7 +114,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             updatedAt: Date.now(),
         };
         setSettings(prev => ({ ...prev, llmPresets: [...prev.llmPresets, copy] }));
-        setHasChanges(true);
     }, []);
 
     const deletePreset = useCallback((preset: LLMPreset) => {
@@ -134,7 +124,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             selectedPresetId: prev.selectedPresetId === preset.id ? null : prev.selectedPresetId,
         }));
         setEditingPreset(current => current?.id === preset.id ? null : current);
-        setHasChanges(true);
     }, []);
 
     const selectTemplate = useCallback((template: PromptTemplate) => {
@@ -146,7 +135,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             ...prev,
             promptTemplates: [...prev.promptTemplates, template],
         }));
-        setHasChanges(true);
     }, []);
 
     const updateTemplate = useCallback((updated: PromptTemplate) => {
@@ -155,7 +143,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             promptTemplates: prev.promptTemplates.map(t => t.id === updated.id ? updated : t),
         }));
         setEditingTemplate(updated);
-        setHasChanges(true);
     }, []);
 
     const deleteTemplate = useCallback((template: PromptTemplate) => {
@@ -165,7 +152,6 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             promptTemplates: prev.promptTemplates.filter(t => t.id !== template.id),
         }));
         setEditingTemplate(current => current?.id === template.id ? null : current);
-        setHasChanges(true);
     }, []);
 
     /**
@@ -199,20 +185,11 @@ export function useLLMPresets(): UseLLMPresetsReturn {
             };
         });
         setEditingTemplate(null);
-        setHasChanges(true);
     }, []);
 
     const saveLLMSettings = useCallback(() => {
-        // 仅保存 LLM 相关设置，保留其他设置
-        const currentSettings = SettingsManager.get('apiSettings') || {};
-        SettingsManager.set('apiSettings', {
-            ...currentSettings,
-            llmPresets: settings.llmPresets,
-            promptTemplates: settings.promptTemplates,
-            selectedPresetId: settings.selectedPresetId,
-        } as any);
-        setHasChanges(false);
-    }, [settings]);
+        saveSettings();
+    }, [saveSettings]);
 
     return {
         addPreset,

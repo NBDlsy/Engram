@@ -50,6 +50,8 @@ const server = createServer((req, res) => {
         const sync = url.searchParams.has('sync');
         const databaseExport = url.searchParams.has('export');
         const recall = url.searchParams.has('recall');
+        const settingsSync = url.searchParams.has('settings-sync');
+        const secondarySettings = url.searchParams.has('settings-secondary');
         const benchmark = url.searchParams.has('benchmark');
         const logHistory = url.searchParams.has('log-history');
         const featureGuide = url.searchParams.has('guide');
@@ -99,6 +101,7 @@ const server = createServer((req, res) => {
                 if (snapshot) {
                     context.chatId = snapshot.chatId;
                     context.chat = snapshot.chat;
+                    window.__savedReceiptChat = JSON.parse(JSON.stringify(snapshot.chat));
                     context.extensionSettings.engram.apiSettings.recallConfig.showRecallReceipt = snapshot.enabled;
                     context.extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth = snapshot.width;
                     document.getElementById('chat').replaceChildren();
@@ -111,6 +114,40 @@ const server = createServer((req, res) => {
                 }
             ` : ''}
             window.SillyTavern = { getContext: () => context };
+            ${settingsSync ? `
+                const settingsKey = 'engram-settings-fixture-' + window.__browserRun;
+                const savedSettings = JSON.parse(sessionStorage.getItem(settingsKey) || 'null');
+                if (savedSettings) {context.extensionSettings = savedSettings;}
+                else {
+                    context.extensionSettings.engram.apiSettings.recallConfig.useEmbedding = true;
+                    context.extensionSettings.engram.apiSettings.embeddingConfig = { enabled: true,
+                        concurrency: 5, trigger: 'with_trim', keepRecentCount: 3 };
+                    ${secondarySettings ? `
+                        const settings = context.extensionSettings.engram;
+                        settings.apiSettings.llmPresets = [{ id: 'config-model', name: '初始模型', source: 'tavern',
+                            parameters: { temperature: 1, topP: 1, maxTokens: 2000, frequencyPenalty: 0, presencePenalty: 0 },
+                            context: { maxChatHistory: -1 }, createdAt: 1, updatedAt: 1 }];
+                        settings.apiSettings.selectedPresetId = 'config-model';
+                        settings.apiSettings.promptTemplates = ['summary', 'preprocessing'].map((category, index) => ({
+                            id: 'config-template-' + index, name: index ? '初始快捷模板' : '初始模板', category,
+                            enabled: true, isBuiltIn: false, boundPresetId: null, systemPrompt: '初始系统',
+                            userPromptTemplate: '{{userInput}}', injectionMode: 'append', createdAt: 1, updatedAt: 1 }));
+                        settings.apiSettings.worldbookConfig = { enabled: true, includeGlobal: true,
+                            enableEJS: true, disabledWorldbooks: [], disabledEntries: {} };
+                        settings.summarizerConfig = { enabled: true, autoHide: false, floorInterval: 10, bufferSize: 3,
+                            trimConfig: { enabled: true, trigger: 'count', countLimit: 5, tokenLimit: 1000 } };
+                        settings.regexRules = [{ id: 'config-rule', name: '初始规则', enabled: true, pattern: '旧',
+                            replacement: '新', flags: 'g', scope: 'both' }];
+                        settings.preprocessingConfig = { enabled: true, autoTrigger: false, preview: false,
+                            templateId: 'config-template-1', keepOriginal: true };
+                        settings.apiSettings.recallConfig.usePreprocessing = true;
+                    ` : ''}
+                }
+                context.saveSettingsDebounced = () => {
+                    sessionStorage.setItem(settingsKey, JSON.stringify(context.extensionSettings));
+                    window.__settingsSaveCalls = (window.__settingsSaveCalls || 0) + 1;
+                };
+            ` : ''}
             window.toastr = { info(){}, error(){}, warning(){}, success(){} };
             window.$ = window.jQuery = () => ({ on(){}, off(){}, trigger(){} });
             ${decisionDisplay ? `
@@ -273,6 +310,10 @@ try {
         { name: '窄屏同步设置与手动上传', query: '?sync=1', sync: true, mobile: true },
         { name: '数据库单库、批量文件导入导出与错误预览', query: '?export=1', databaseExport: true },
         { name: '窄屏数据库勾选、全选与文件导入导出', query: '?export=1', databaseExport: true, mobile: true },
+        { name: '账号设置重新加载、关闭向量与无关修改保存', query: '?recall=1&settings-sync=1', settingsSync: true },
+        { name: '窄屏账号设置重新加载、关闭向量与无关修改保存', query: '?recall=1&settings-sync=1', settingsSync: true, mobile: true },
+        { name: '其他配置页面与运行态同步、编辑保留及刷新', query: '?recall=1&settings-sync=1&settings-secondary=1', secondarySettings: true },
+        { name: '窄屏其他配置页面与运行态同步、编辑保留及刷新', query: '?recall=1&settings-sync=1&settings-secondary=1', secondarySettings: true, mobile: true },
         { name: '召回第二阶段配置与纯关键词关联预览', query: '?recall=1', recall: true },
         { name: '窄屏召回预算配置与关联预览', query: '?recall=1', recall: true, mobile: true },
         { name: '类脑默认参数恢复与最终预算开关', query: '?recall=1', recallControls: true },
@@ -334,6 +375,136 @@ try {
             }
             await evaluate("document.getElementById('engram-drawer-icon').click()");
             await waitFor("!!document.getElementById('engram-panel-root')");
+            if (scenario.secondarySettings) {
+                const clickButton = async text => {
+                    await waitFor(`Array.from(document.querySelectorAll('#engram-panel-root button')).some(button => button.textContent.trim() === ${JSON.stringify(text)})`);
+                    await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root button')).find(button => button.textContent.trim() === ${JSON.stringify(text)}).click()`);
+                };
+                const changeSettings = async source => {
+                    await evaluate(`(async () => {
+                        const context = window.SillyTavern.getContext();
+                        const data = JSON.parse(JSON.stringify(context.extensionSettings.engram));
+                        ${source}
+                        context.extensionSettings.engram = data;
+                        context.saveSettingsDebounced();
+                        for (const callback of window.__hostHandlers.get('extension_settings_loaded') || []) {await callback();}
+                    })()`);
+                };
+                const readSaved = () => evaluate(`JSON.parse(sessionStorage.getItem('engram-settings-fixture-' + window.__browserRun)).engram`);
+                await evaluate(`window.__findSettingsSwitch = text => {
+                    let element = Array.from(document.querySelectorAll('#engram-panel-root span, #engram-panel-root label, #engram-panel-root h2'))
+                        .find(item => item.textContent.trim() === text);
+                    while (element && !element.querySelector('[role="switch"]')) {element = element.parentElement;}
+                    return element?.querySelector('[role="switch"]');
+                }`);
+                await clickButton('数据处理');
+                await waitFor(`!!window.__findSettingsSwitch('自动总结')`);
+                await evaluate(`window.__findSettingsSwitch('自动隐藏').click()`);
+                await waitFor(`window.SillyTavern.getContext().extensionSettings.engram.summarizerConfig.autoHide === true`);
+                await changeSettings(`data.summarizerConfig.enabled = false; data.summarizerConfig.trimConfig.enabled = false;`);
+                await waitFor(`window.__findSettingsSwitch('自动总结').getAttribute('aria-checked') === 'false'`);
+                assert.equal(await evaluate(`window.__findSettingsSwitch('精简配置').getAttribute('aria-checked')`), 'false');
+                assert.equal(await evaluate(`window.__findSettingsSwitch('自动隐藏').getAttribute('aria-checked')`), 'true');
+
+                await clickButton('API 预设');
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('初始模型')`);
+                await changeSettings(`data.apiSettings.llmPresets[0].name = '远端模型';`);
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('远端模型')`);
+                await clickButton('提示词模板');
+                await waitFor(`Array.from(document.querySelectorAll('#engram-panel-root h3, #engram-panel-root h4')).some(element => element.textContent.trim() === '初始模板')`);
+                await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root h3, #engram-panel-root h4'))
+                    .find(element => element.textContent.trim() === '初始模板').closest('.group').querySelector('button[title="点击禁用"]').click()`);
+                await changeSettings(`const item = data.apiSettings.promptTemplates.find(item => item.id === 'config-template-0');
+                    item.name = '远端模板'; item.systemPrompt = '远端系统';
+                    data.apiSettings.promptTemplates.push({ ...item, id: 'remote-new', name: '远端新增', enabled: false });`);
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('远端模板') && document.getElementById('engram-panel-root').textContent.includes('远端新增')`);
+                await clickButton('保存');
+                let saved = await readSaved();
+                const edited = saved.apiSettings.promptTemplates.find(item => item.id === 'config-template-0');
+                assert.equal(edited.enabled, false, '模板未保存的关闭状态应保留');
+                assert.equal(edited.systemPrompt, '远端系统', '同一模板的其他远端修改应保留');
+                assert.equal(saved.apiSettings.llmPresets[0].name, '远端模型', '保存模板不能覆盖预设新版本');
+                assert.ok(saved.apiSettings.promptTemplates.some(item => item.id === 'remote-new'));
+
+                await clickButton('正则规则');
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('初始规则')`);
+                await changeSettings(`data.regexRules = []; data.regexRulesConfigured = true;`);
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('无规则')`);
+                assert.ok(!await evaluate(`document.getElementById('engram-panel-root').textContent.includes('移除思维链')`), '显式清空不能恢复默认规则');
+
+                await clickButton('世界书');
+                await waitFor(`!!window.__findSettingsSwitch('启用世界书增强')`);
+                await evaluate(`window.__findSettingsSwitch('启用 EJS 模板 (ST-Prompt-Template)').click()`);
+                await changeSettings(`data.apiSettings.worldbookConfig.enabled = false;
+                    data.apiSettings.worldbookConfig.disabledEntries = { remote: [7] };
+                    data.theme = 'tokyoLight'; data.glassSettings = { enabled: true, opacity: 0.8, blur: 2 };`);
+                await waitFor(`window.__findSettingsSwitch('启用世界书增强').getAttribute('aria-checked') === 'false'`);
+                assert.equal(await evaluate(`window.__findSettingsSwitch('启用 EJS 模板 (ST-Prompt-Template)').getAttribute('aria-checked')`), 'false');
+                await clickButton('保存');
+                saved = await readSaved();
+                assert.equal(saved.apiSettings.worldbookConfig.enabled, false);
+                assert.equal(saved.apiSettings.worldbookConfig.enableEJS, false);
+                assert.deepEqual(saved.apiSettings.worldbookConfig.disabledEntries, { remote: [7] });
+                assert.equal(await evaluate(`document.documentElement.classList.contains('dark')`), false, '主题实际样式随账号配置更新');
+                assert.equal(await evaluate(`document.documentElement.style.getPropertyValue('--glass-blur')`), '2px');
+
+                await evaluate(`document.getElementById('engram-quick-panel-trigger').click()`);
+                await waitFor(`document.body.textContent.includes('初始快捷模板')`);
+                await changeSettings(`data.apiSettings.promptTemplates.find(item => item.id === 'config-template-1').name = '快捷新模板';`);
+                await waitFor(`document.body.textContent.includes('快捷新模板')`);
+                await evaluate(`window.__beforeSecondaryReload = true`);
+                await call('Page.reload', { ignoreCache: true });
+                await waitFor(`document.readyState === 'complete' && window.__beforeSecondaryReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                await assertEntrances();
+                await evaluate(`document.getElementById('engram-drawer-icon').click()`);
+                await clickButton('API 预设');
+                await clickButton('正则规则');
+                await waitFor(`document.getElementById('engram-panel-root').textContent.includes('无规则')`);
+                saved = await readSaved();
+                assert.equal(saved.summarizerConfig.enabled, false);
+                assert.equal(saved.summarizerConfig.trimConfig.enabled, false);
+                assert.equal(saved.apiSettings.promptTemplates.find(item => item.id === 'config-template-0').enabled, false);
+                assert.equal(saved.theme, 'tokyoLight');
+            }
+            if (scenario.settingsSync) {
+                const openRecallSettings = async () => {
+                    await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '数据处理')`);
+                    await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '数据处理').click()`);
+                    await waitFor(`Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '召回配置')`);
+                    await evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '召回配置').click()`);
+                    await waitFor(`!!document.getElementById('engram-vector-recall-toggle')`);
+                };
+                await openRecallSettings();
+                assert.equal(await evaluate(`document.getElementById('engram-vector-recall-toggle').getAttribute('aria-checked')`), 'true');
+                // 模拟酒馆在插件已加载后读入电脑端保存的账号配置。
+                await evaluate(`(async () => {
+                    const context = window.SillyTavern.getContext();
+                    const settings = JSON.parse(JSON.stringify(context.extensionSettings.engram));
+                    settings.apiSettings.recallConfig.useEmbedding = false;
+                    settings.apiSettings.recallConfig.useAgenticRAG = true;
+                    settings.apiSettings.embeddingConfig.enabled = false;
+                    context.extensionSettings.engram = settings;
+                    for (const callback of window.__hostHandlers.get('extension_settings_loaded') || []) {await callback();}
+                })()`);
+                await waitFor(`document.getElementById('engram-vector-recall-toggle').getAttribute('aria-checked') === 'false'`);
+                assert.equal(await evaluate(`Array.from(document.querySelectorAll('div')).find(element =>
+                    element.textContent.trim() === 'Agentic RAG').parentElement.querySelector('[role="switch"]').getAttribute('aria-checked')`), 'true');
+                await evaluate(`document.getElementById('engram-recall-receipt-toggle').click()`);
+                await waitFor(`JSON.parse(sessionStorage.getItem('engram-settings-fixture-' + window.__browserRun))?.engram?.apiSettings?.recallConfig?.showRecallReceipt === false`);
+                const saved = await evaluate(`JSON.parse(sessionStorage.getItem('engram-settings-fixture-' + window.__browserRun))`);
+                assert.equal(saved.engram.apiSettings.recallConfig.useEmbedding, false, '修改回执显示不能重新开启向量检索');
+                assert.equal(saved.engram.apiSettings.embeddingConfig.enabled, false, '不能重新开启自动嵌入');
+                await evaluate(`window.__beforeSettingsReload = true`);
+                await call('Page.reload', { ignoreCache: true });
+                await waitFor(`document.readyState === 'complete' && window.__beforeSettingsReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                await assertEntrances();
+                await evaluate("document.getElementById('engram-drawer-icon').click()");
+                await waitFor("!!document.getElementById('engram-panel-root')");
+                await openRecallSettings();
+                assert.equal(await evaluate(`document.getElementById('engram-vector-recall-toggle').getAttribute('aria-checked')`), 'false', '刷新后继续关闭向量检索');
+                assert.equal(await evaluate(`document.getElementById('engram-recall-receipt-toggle').getAttribute('aria-checked')`), 'false', '刷新后恢复其他修改');
+                assert.equal(await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.embeddingConfig.enabled`), false);
+            }
             if (scenario.logHistory) {
                 await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'EngramLogs'))`);
                 // 写入与生产存储相同的完整记录，再通过真实页面刷新和按钮验证恢复。

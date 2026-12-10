@@ -7,6 +7,8 @@
  */
 
 import { Logger } from '@/core/logger';
+import { SettingsManager } from '@/config/settings';
+import { isEqual } from 'lodash';
 import type {
     RegexRule,
     RegexScope} from '@/config/types/data_processing';
@@ -252,4 +254,12 @@ export class RegexProcessor {
 
 /** 默认实例 */
 export const regexProcessor = new RegexProcessor();
+let observedRules = structuredClone(SettingsManager.getEffectiveRegexRules());
+regexProcessor.setRules(observedRules);
+SettingsManager.subscribe(() => {
+    const rules = SettingsManager.getEffectiveRegexRules();
+    if (isEqual(observedRules, rules)) {return;}
+    observedRules = structuredClone(rules);
+    regexProcessor.setRules(rules);
+});
 

@@ -85,13 +85,11 @@ export function QuickPanel({ isOpen, onClose }: QuickPanelProps) {
 
             // 2. Recall Config & Templates
             const apiSettings = SettingsManager.get('apiSettings');
-            if (apiSettings) {
-                const newRecall = apiSettings.recallConfig || {};
-                setRecallConfig((prev: any) => (JSON.stringify(prev) !== JSON.stringify(newRecall) ? newRecall : prev));
+            const newRecall = apiSettings?.recallConfig || {};
+            setRecallConfig((prev: any) => (JSON.stringify(prev) !== JSON.stringify(newRecall) ? newRecall : prev));
 
-                const newTemplates = apiSettings.promptTemplates || [];
-                setTemplates(prev => newTemplates.length !== prev.length ? newTemplates : prev);
-            }
+            const newTemplates = apiSettings?.promptTemplates || [];
+            setTemplates(prev => JSON.stringify(newTemplates) !== JSON.stringify(prev) ? newTemplates : prev);
         };
 
         syncData(); // 初始化读取

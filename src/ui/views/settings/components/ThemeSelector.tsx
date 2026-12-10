@@ -1,5 +1,4 @@
-import React, { useEffect } from 'react';
-import { ThemeManager } from '@/ui/services/ThemeManager';
+import React from 'react';
 import type { ThemeName } from '../../../styles/themes';
 import { themes } from '../../../styles/themes';
 import { useThemeStore } from '@/state/themeStore';
@@ -14,11 +13,6 @@ interface ThemeOption {
 
 export const ThemeSelector: React.FC = () => {
     const { theme: currentTheme, setTheme } = useThemeStore();
-
-    // Re-sync with ThemeManager if needed on mount, though unneeded because zustand is init correctly.
-    useEffect(() => {
-        setTheme(ThemeManager.getTheme());
-    }, []);
 
     const handleThemeChange = (themeId: ThemeName) => {
         setTheme(themeId);

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@/config/settings', () => ({
     SettingsManager: {
         getSettings: vi.fn(),
+        getEffectiveRegexRules: vi.fn(() => []),
+        subscribe: vi.fn(() => () => {}),
         incrementStatistic: vi.fn(),
     },
 }));

@@ -382,6 +382,12 @@ export function useDashboardData(refreshInterval = 2000): DashboardData & {
     }, [refresh]);
 
     // 初始加载 + 定时刷新 (Phase 3 Performance)
+    useEffect(() => SettingsManager.subscribe(() => {
+        void fetchFeatureStatus();
+        fetchSystemHealth();
+        fetchGlobalStats();
+    }), [fetchFeatureStatus, fetchSystemHealth, fetchGlobalStats]);
+
     useEffect(() => {
         isMounted.current = true;
         refreshRef.current(); // 立即执行一次

@@ -5,6 +5,7 @@
  */
 
 import { SettingsManager } from '@/config/settings';
+import { mergeSettingsChanges } from '@/config/SettingsChanges';
 import { DEFAULT_TRIM_CONFIG } from '@/config/types/defaults';
 import type { TrimConfig } from '@/config/types/memory';
 import { LogModule, Logger } from '@/core/logger';
@@ -55,10 +56,12 @@ export interface TrimmerStatus {
  */
 class EventTrimmer {
     private config: TrimConfig;
+    private observedStored?: TrimConfig;
     private isTrimming = false;
 
     constructor(config?: Partial<TrimConfig>) {
         this.config = this.getEffectiveConfig(config);
+        SettingsManager.subscribe(() => {this.config = this.getEffectiveConfig();});
     }
 
     /**
@@ -73,12 +76,11 @@ class EventTrimmer {
     }
 
     private getEffectiveConfig(override: Partial<TrimConfig> = {}): TrimConfig {
-        return {
-            ...DEFAULT_TRIM_CONFIG,
-            ...this.getStoredConfig(),
-            ...this.config,
-            ...override,
-        };
+        const stored = { ...DEFAULT_TRIM_CONFIG, ...this.getStoredConfig() };
+        const effective = this.config ? mergeSettingsChanges(this.observedStored || stored, this.config, stored) : stored;
+        this.observedStored = structuredClone(stored);
+        this.config = { ...effective, ...override };
+        return { ...this.config };
     }
 
     /**

@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/config/settings', () => ({
     SettingsManager: {
+        getEffectiveRegexRules: vi.fn(() => []),
+        subscribe: vi.fn(() => () => {}),
         getSettings: vi.fn(() => ({
             apiSettings: {
                 llmPresets: [],

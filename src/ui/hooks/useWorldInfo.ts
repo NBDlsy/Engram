@@ -2,7 +2,8 @@ import { SettingsManager } from "@/config/settings";
 import type { EngramAPISettings, WorldbookConfig, WorldbookConfigProfile } from '@/config/types/defaults';
 import { getDefaultAPISettings } from '@/config/types/defaults';
 import { WorldInfoService, getTavernHelper } from '@/integrations/tavern/worldbook';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSettingsDraft } from './useSettingsDraft';
 
 export interface UseWorldInfoReturn {
     worldbookStructure: Record<string, any[]>;
@@ -28,13 +29,17 @@ export interface UseWorldInfoReturn {
 
 export function useWorldInfo(): UseWorldInfoReturn {
     const [worldbookStructure, setWorldbookStructure] = useState<Record<string, any[]>>({});
-    const [disabledEntries, setDisabledEntries] = useState<Record<string, number[]>>(SettingsManager.get('apiSettings')?.worldbookConfig?.disabledEntries || {});
-    const [disabledWorldbooks, setDisabledWorldbooks] = useState<string[]>([]);
     const [currentCharWorldbook, setCurrentCharWorldbook] = useState<string | null>(null);
-    const [worldbookConfig, setWorldbookConfig] = useState<WorldbookConfig | undefined>(SettingsManager.get('apiSettings')?.worldbookConfig || getDefaultAPISettings().worldbookConfig);
-    const [worldbookProfiles, setWorldbookProfiles] = useState<WorldbookConfigProfile[]>(SettingsManager.get('apiSettings')?.worldbookProfiles || []);
     const [worldbookScopes, setWorldbookScopes] = useState<{ global: string[]; chat: string[]; installed: string[] }>({ chat: [], global: [], installed: [] });
-    const [hasChanges, setHasChanges] = useState(false);
+    const defaults = useMemo(() => getDefaultAPISettings().worldbookConfig, []);
+    const { settings, updateSettings, saveSettings, refreshSettings, hasChanges } = useSettingsDraft(() => {
+        const api = SettingsManager.get('apiSettings');
+        return { worldbookConfig: { ...defaults, ...api?.worldbookConfig } as WorldbookConfig,
+            worldbookProfiles: api?.worldbookProfiles || [] };
+    }, value => SettingsManager.set('apiSettings', { ...SettingsManager.get('apiSettings'), ...value } as EngramAPISettings));
+    const { worldbookConfig, worldbookProfiles } = settings;
+    const disabledEntries = worldbookConfig.disabledEntries || {};
+    const disabledWorldbooks = worldbookConfig.disabledWorldbooks || [];
 
     const loadWorldbookState = useCallback(async () => {
         // 1. 加载结构
@@ -48,87 +53,52 @@ export function useWorldInfo(): UseWorldInfoReturn {
         // 2. 加载当前角色状态 (仅记录当前角色世界书用于 fallback)
         const helper = getTavernHelper();
         const charBooks = helper?.getCharWorldbookNames?.('current');
-        if (charBooks?.primary) {
-            setCurrentCharWorldbook(charBooks.primary);
-        }
-
-        // 3. 加载设置
-        const apiSettings = SettingsManager.get('apiSettings');
-        const config = apiSettings?.worldbookConfig;
-        setWorldbookConfig(config);
-        if (config?.disabledWorldbooks) {
-            setDisabledWorldbooks(config.disabledWorldbooks);
-        }
-        if (config?.disabledEntries) {
-            setDisabledEntries(config.disabledEntries);
-        }
-        setWorldbookProfiles(apiSettings?.worldbookProfiles || []);
-    }, []);
+        setCurrentCharWorldbook(charBooks?.primary || null);
+        refreshSettings();
+    }, [refreshSettings]);
 
     useEffect(() => {
         loadWorldbookState();
     }, [loadWorldbookState]);
 
     const toggleWorldbook = useCallback((name: string, disabled: boolean) => {
-        setDisabledWorldbooks(prev => {
-            const next = disabled ? [...new Set([...prev, name])] : prev.filter(n => n !== name);
-            setWorldbookConfig((prevConfig: WorldbookConfig | undefined) => prevConfig ? { ...prevConfig, disabledWorldbooks: next } : { ...getDefaultAPISettings().worldbookConfig, disabledWorldbooks: next });
-            return next;
+        updateSettings(previous => {
+            const names = previous.worldbookConfig.disabledWorldbooks || [];
+            return { ...previous, worldbookConfig: { ...previous.worldbookConfig,
+                disabledWorldbooks: disabled ? [...new Set([...names, name])] : names.filter(item => item !== name) } };
         });
-        setHasChanges(true);
-    }, []);
+    }, [updateSettings]);
 
     const toggleEntry = useCallback((worldbook: string, uid: number, disabled: boolean) => {
-        setDisabledEntries(prev => {
-            const currentList = prev[worldbook] || [];
+        updateSettings(previous => {
+            const entries = previous.worldbookConfig.disabledEntries || {};
+            const currentList = entries[worldbook] || [];
             const nextList = disabled ? [...new Set([...currentList, uid])] : currentList.filter(id => id !== uid);
-            return { ...prev, [worldbook]: nextList };
+            return { ...previous, worldbookConfig: { ...previous.worldbookConfig,
+                disabledEntries: { ...entries, [worldbook]: nextList } } };
         });
-        setHasChanges(true);
-    }, []);
+    }, [updateSettings]);
 
     const updateWorldbookConfig = useCallback((config: WorldbookConfig) => {
-        setWorldbookConfig(config);
-        if (config.disabledWorldbooks) {
-            setDisabledWorldbooks(config.disabledWorldbooks);
-        }
-        setHasChanges(true);
-    }, []);
+        updateSettings(previous => ({ ...previous, worldbookConfig: config }));
+    }, [updateSettings]);
 
     const addProfile = useCallback((profile: WorldbookConfigProfile) => {
-        setWorldbookProfiles(prev => [...prev, profile]);
-        setHasChanges(true);
-    }, []);
+        updateSettings(previous => ({ ...previous, worldbookProfiles: [...previous.worldbookProfiles, profile] }));
+    }, [updateSettings]);
 
     const updateProfile = useCallback((id: string, updates: Partial<WorldbookConfigProfile>) => {
-        setWorldbookProfiles(prev => prev.map(p => p.id === id ? { ...p, ...updates, updatedAt: Date.now() } : p));
-        setHasChanges(true);
-    }, []);
+        updateSettings(previous => ({ ...previous, worldbookProfiles: previous.worldbookProfiles.map(p =>
+            p.id === id ? { ...p, ...updates, updatedAt: Date.now() } : p) }));
+    }, [updateSettings]);
 
     const deleteProfile = useCallback((id: string) => {
-        setWorldbookProfiles(prev => prev.filter(p => p.id !== id));
-        setHasChanges(true);
-    }, []);
+        updateSettings(previous => ({ ...previous, worldbookProfiles: previous.worldbookProfiles.filter(p => p.id !== id) }));
+    }, [updateSettings]);
 
     const saveWorldInfo = useCallback(async () => {
-        // 保存全局配置和Profiles
-        const currentSettings = (SettingsManager.get('apiSettings') || {}) as EngramAPISettings;
-        const newWorldbookConfig = {
-            ...currentSettings.worldbookConfig,
-            ...worldbookConfig,
-            disabledWorldbooks,
-            disabledEntries
-        };
-
-        SettingsManager.set('apiSettings', {
-            ...currentSettings,
-            worldbookConfig: newWorldbookConfig,
-            worldbookProfiles
-        });
-
-        // 角色世界书的本地状态废弃，统一写入上述全局 config
-        setHasChanges(false);
-    }, [disabledWorldbooks, disabledEntries, currentCharWorldbook, worldbookConfig, worldbookProfiles]);
+        saveSettings();
+    }, [saveSettings]);
 
     return {
         addProfile,

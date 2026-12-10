@@ -7,6 +7,7 @@
  */
 
 import { SettingsManager } from '@/config/settings';
+import { mergeSettingsChanges } from '@/config/SettingsChanges';
 import { DEFAULT_ENTITY_CONFIG } from '@/config/types/defaults';
 import type { EntityExtractConfig } from '@/config/types/memory';
 import { EventBus } from '@/core/events';
@@ -42,6 +43,12 @@ export class EntityBuilder {
         // V0.9.10: Fix - 优先从 SettingsManager 加载持久化配置
         const savedConfig = SettingsManager.get('apiSettings')?.entityExtractConfig;
         this.config = { ...DEFAULT_ENTITY_CONFIG, ...savedConfig, ...config };
+        let observed = structuredClone({ ...DEFAULT_ENTITY_CONFIG, ...savedConfig });
+        SettingsManager.subscribe(() => {
+            const next = { ...DEFAULT_ENTITY_CONFIG, ...SettingsManager.get('apiSettings')?.entityExtractConfig };
+            this.config = mergeSettingsChanges(observed, next, this.config);
+            observed = structuredClone(next);
+        });
     }
 
     /** Clear pending review state */

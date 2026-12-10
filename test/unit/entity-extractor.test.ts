@@ -28,6 +28,7 @@ vi.mock('@/core/events/EventWatcher', () => ({
 
 vi.mock('@/config/settings', () => ({
     SettingsManager: {
+        subscribe: vi.fn(() => () => {}),
         get: vi.fn((key: string) => {
             if (key === 'apiSettings') {
                 return {

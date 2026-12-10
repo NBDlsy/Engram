@@ -3,6 +3,7 @@
  */
 
 import { SettingsManager } from "@/config/settings";
+import { mergeSettingsChanges } from '@/config/SettingsChanges';
 import { eventWatcher } from '@/core/events/EventWatcher';
 import { getDbForChat } from '@/data/db';
 import { getEventSource } from '@/data/EventIdentity';
@@ -75,6 +76,12 @@ class SummarizerService {
         // 优先使用传入配置，其次加载持久化配置，最后使用默认配置
         const savedConfig = SettingsManager.get('summarizerConfig') as Partial<SummarizerConfig>;
         this.config = { ...DEFAULT_SUMMARIZER_CONFIG, ...savedConfig, ...config };
+        let observed = structuredClone({ ...DEFAULT_SUMMARIZER_CONFIG, ...savedConfig });
+        SettingsManager.subscribe(() => {
+            const next = { ...DEFAULT_SUMMARIZER_CONFIG, ...SettingsManager.getSummarizerSettings() };
+            this.config = mergeSettingsChanges(observed, next, this.config);
+            observed = structuredClone(next);
+        });
     }
 
     // ==================== 元数据操作 ====================
@@ -601,7 +608,7 @@ class SummarizerService {
      * 更新配置
      */
     updateConfig(config: Partial<SummarizerConfig>): void {
-        this.config = { ...this.config, ...config };
+        this.config = { ...this.config, ...SettingsManager.getSummarizerSettings(), ...config };
         // 持久化保存
         SettingsManager.set('summarizerConfig', this.config);
         this.log('debug', '配置已更新并保存', this.config);

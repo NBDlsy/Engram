@@ -11,6 +11,8 @@ import manifest from '../../../manifest.json';
 export class ThemeManager {
     private static STORAGE_KEY = 'engram-theme';
     private static currentTheme: ThemeName = 'claudeDark';
+    private static subscribed = false;
+    private static observedSettings?: string;
 
     /**
      * 初始化主题系统
@@ -32,10 +34,27 @@ export class ThemeManager {
             }
         }
 
-        const themeToLoad = themes[saved] ? saved : 'claudeDark'; // Default to Claude Dark
-        this.setTheme(themeToLoad);
+        this.syncSavedTheme();
+        if (!this.subscribed) {
+            this.subscribed = true;
+            SettingsManager.subscribe(() => this.syncSavedTheme());
+        }
+        Logger.info('ThemeManager', `主题系统初始化完成: ${this.currentTheme}`);
+    }
 
-        Logger.info('ThemeManager', `主题系统初始化完成: ${themeToLoad}`);
+    private static syncSavedTheme(): void {
+        const settings = SettingsManager.getSettings();
+        const theme = themes[settings.theme as ThemeName] ? settings.theme as ThemeName : 'claudeDark';
+        const signature = JSON.stringify([theme, settings.glassSettings]);
+        if (signature === this.observedSettings && theme === this.currentTheme) {return;}
+        this.observedSettings = signature;
+        this.applyTheme(theme);
+    }
+
+    private static applyTheme(theme: ThemeName): void {
+        this.currentTheme = theme;
+        try {localStorage.setItem(this.STORAGE_KEY, theme);} catch { /* 本地冗余缓存不影响账号主题。 */ }
+        this.applyThemeVariables(theme);
     }
 
     /**
@@ -47,13 +66,8 @@ export class ThemeManager {
             themeName = 'claudeDark';
         }
 
-        this.currentTheme = themeName;
-        // Save to SettingsManager (ST persistence)
-        SettingsManager.set('theme', themeName);
-        // Also keep localStorage for redundancy/boot speed if ST isn't ready immediately
-        localStorage.setItem(this.STORAGE_KEY, themeName);
-
-        this.applyThemeVariables(themeName);
+        if (SettingsManager.get('theme') !== themeName) {SettingsManager.set('theme', themeName);}
+        this.applyTheme(themeName);
     }
 
     /**

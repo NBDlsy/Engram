@@ -5,7 +5,8 @@
  */
 
 import { ThemeManager } from '@/ui/services/ThemeManager';
-import type { ThemeName } from '@/ui/styles/themes';
+import { type ThemeName, themes } from '@/ui/styles/themes';
+import { SettingsManager } from '@/config/settings';
 import { create } from 'zustand';
 
 interface ThemeState {
@@ -31,8 +32,12 @@ interface ThemeState {
  * }
  * ```
  */
+const getSavedTheme = (): ThemeName => {
+    const theme = SettingsManager.get('theme') as ThemeName;
+    return themes[theme] ? theme : 'claudeDark';
+};
 export const useThemeStore = create<ThemeState>((set) => ({
-    isDarkMode: !['tokyoLight', 'catppuccinLatte'].includes(ThemeManager.getTheme()),
+    isDarkMode: !['tokyoLight', 'catppuccinLatte'].includes(getSavedTheme()),
     setTheme: (theme) => {
         ThemeManager.setTheme(theme);
         set({
@@ -41,5 +46,11 @@ export const useThemeStore = create<ThemeState>((set) => ({
         });
     },
 
-    theme: ThemeManager.getTheme(),
+    theme: getSavedTheme(),
 }));
+SettingsManager.subscribe(() => {
+    const theme = getSavedTheme();
+    if (theme !== useThemeStore.getState().theme) {
+        useThemeStore.setState({ theme, isDarkMode: !['tokyoLight', 'catppuccinLatte'].includes(theme) });
+    }
+});

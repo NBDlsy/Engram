@@ -3,10 +3,12 @@
  *
  * 管理 summarizerConfig (自动总结) 和 trimConfig (精简)
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback } from 'react';
 import { SettingsManager } from "@/config/settings";
 import { DEFAULT_TRIM_CONFIG } from '@/config/types/defaults';
 import type { TrimConfig } from '@/config/types/memory';
+import { DEFAULT_SUMMARIZER_CONFIG } from '@/modules/memory/types';
+import { useSettingsDraft } from './useSettingsDraft';
 
 // 兼容旧的 Summarizer Config 接口
 interface SummarizerSettings {
@@ -15,13 +17,6 @@ interface SummarizerSettings {
     bufferSize: number;
     autoHide: boolean;
 }
-
-const DEFAULT_SUMMARIZER_SETTINGS: SummarizerSettings = {
-    autoEnabled: true,
-    autoHide: false,
-    bufferSize: 3,
-    floorInterval: 10,
-};
 
 export interface UseSummarizerConfigReturn {
     summarizerSettings: SummarizerSettings;
@@ -35,76 +30,40 @@ export interface UseSummarizerConfigReturn {
 }
 
 export function useSummarizerConfig(): UseSummarizerConfigReturn {
-    // 状态
-    const [summarizerSettings, setSummarizerSettings] = useState<SummarizerSettings>(DEFAULT_SUMMARIZER_SETTINGS);
-    const [trimConfig, setTrimConfig] = useState<TrimConfig>(DEFAULT_TRIM_CONFIG);
-    const [hasChanges, setHasChanges] = useState(false);
-
-    // 加载初始配置
-    useEffect(() => {
-        loadConfig();
-    }, []);
-
-    const loadConfig = async () => {
-        try {
-            // 加载 Summarizer Service 状态
-            const { summarizerService } = await import('@/modules/memory');
-            const config = summarizerService.getConfig();
-            setSummarizerSettings({
-                autoEnabled: config.enabled,
-                autoHide: config.autoHide || false,
-                bufferSize: config.bufferSize || 3,
-                floorInterval: config.floorInterval
-            });
-
-            // 加载 Trim Config
-            const savedTrimConfig = SettingsManager.getSummarizerSettings()?.trimConfig;
-            if (savedTrimConfig) {
-                setTrimConfig({ ...DEFAULT_TRIM_CONFIG, ...savedTrimConfig });
-            }
-        } catch (error) {
-            console.error('Failed to load summarizer config:', error);
-        }
-    };
+    const { settings, updateSettings, saveSettings, hasChanges } = useSettingsDraft(() => {
+        const saved = SettingsManager.getSummarizerSettings();
+        const config = { ...DEFAULT_SUMMARIZER_CONFIG, ...saved };
+        return {
+            summarizerSettings: { autoEnabled: config.enabled, autoHide: config.autoHide ?? false,
+                bufferSize: config.bufferSize ?? 3, floorInterval: config.floorInterval } as SummarizerSettings,
+            trimConfig: { ...DEFAULT_TRIM_CONFIG, ...saved.trimConfig } as TrimConfig,
+        };
+    }, value => SettingsManager.setSummarizerSettings({ enabled: value.summarizerSettings.autoEnabled,
+        autoHide: value.summarizerSettings.autoHide, bufferSize: value.summarizerSettings.bufferSize,
+        floorInterval: value.summarizerSettings.floorInterval, trimConfig: value.trimConfig }));
+    const { summarizerSettings, trimConfig } = settings;
 
     // 更新 Summarizer Settings
     const updateSummarizerSettings = useCallback((settings: SummarizerSettings) => {
-        setSummarizerSettings(settings);
-        setHasChanges(true);
-        // 注意：SummarizerService 的更新通常是即时的，这里只是 UI 状态
-        // 实际应用会在 saveSummarizerConfig 中处理
-    }, []);
+        updateSettings(previous => ({ ...previous, summarizerSettings: settings }));
+    }, [updateSettings]);
 
     // 更新 Trim Config
     const updateTrimConfig = useCallback((config: TrimConfig) => {
-        setTrimConfig(config);
-        setHasChanges(true);
-    }, []);
+        updateSettings(previous => ({ ...previous, trimConfig: config }));
+    }, [updateSettings]);
 
     // 保存配置
     const saveSummarizerConfig = useCallback(async () => {
         try {
-            // 1. 保存 Summarizer Service 配置
-            const { summarizerService } = await import('@/modules/memory');
-            summarizerService.updateConfig({
-                autoHide: summarizerSettings.autoHide,
-                bufferSize: summarizerSettings.bufferSize,
-                enabled: summarizerSettings.autoEnabled,
-                floorInterval: summarizerSettings.floorInterval
-            });
-
-            // 2. 保存 Trim Config 到 SettingsManager
-            SettingsManager.setSummarizerSettings({ trimConfig });
-
-            // 3. 同步运行态 EventTrimmer，避免自动触发仍使用旧阈值
+            saveSettings();
+            // 异步加载后读取最新账号配置，避免覆盖等待期间发生的更新。
             const { eventTrimmer } = await import('@/modules/memory/EventTrimmer');
-            eventTrimmer.updateConfig(trimConfig);
-
-            setHasChanges(false);
+            eventTrimmer.updateConfig(SettingsManager.getSummarizerSettings().trimConfig || DEFAULT_TRIM_CONFIG);
         } catch (error) {
             console.error('Failed to save summarizer config:', error);
         }
-    }, [summarizerSettings, trimConfig]);
+    }, [saveSettings]);
 
     return {
         hasChanges,
