@@ -204,7 +204,7 @@ it('Agentic 无效后仍保留没有正文改写的检索增强词', async () =>
         nodes: [], entries: [], agenticDecisionAccepted: false
     });
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
-    expect(retriever.search).toHaveBeenCalledWith('Alice', ['Alice的旧约定']);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', ['Alice的旧约定'], { keywordFallback: true, mode: 'keyword' });
     expect(context.chat[0].mes).toBe('Alice');
 });
 
@@ -243,7 +243,7 @@ function enableAgentic(recalls: any[] | undefined) {
     });
 }
 
-it('Agentic 有效空列表清除历史事件选择，不能被关键词事件兜底覆盖', async () => {
+it('Agentic 复查后的空列表必须先执行关键词检索，再注入结果', async () => {
     enableAgentic([]);
     vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
         nodes: [],
@@ -256,36 +256,33 @@ it('Agentic 有效空列表清除历史事件选择，不能被关键词事件�
         { automatic_trigger: false },
         false
     );
-    expect(retriever.agenticSearch).toHaveBeenCalledWith([], {
-        query: 'Alice'
-    });
-    expect(retriever.search).not.toHaveBeenCalled();
-    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
+    expect(retriever.agenticSearch).not.toHaveBeenCalled();
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([{ id: 'event', summary: 'memory' }], [], expect.any(Function));
     expect(context.chat[0].mes).toBe('Alice');
 });
 
-it('Agentic 事件为空但实体命中时，显式传递归档实体且不补入关键词事件', async () => {
+it('Agentic 空决策的关键词兜底同时传递命中的事件和实体', async () => {
     enableAgentic([]);
     const entities = [{ id: 'alice', description: '完整设定' }];
-    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
-        nodes: [],
+    vi.mocked(retriever.search).mockResolvedValue({
+        nodes: [{ id: 'event', summary: 'memory' }],
         entries: [],
         recalledEntities: entities,
-        agenticDecisionAccepted: true
     } as any);
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!(
         'normal',
         { automatic_trigger: false },
         false
     );
-    expect(retriever.search).not.toHaveBeenCalled();
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
     expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(
-        [],
+        [{ id: 'event', summary: 'memory' }],
         entities, expect.any(Function)
     );
 });
 
-it('Agentic ID 全部无效时才允许传统检索兜底', async () => {
+it('Agentic ID 全部无效时执行关键词兜底', async () => {
     enableAgentic([{ id: 'missing', score: 0.9, reason: '' }]);
     vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({
         nodes: [],
@@ -297,7 +294,7 @@ it('Agentic ID 全部无效时才允许传统检索兜底', async () => {
         { automatic_trigger: false },
         false
     );
-    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
 });
 
 it('Agentic 请求失败时仍可降级关键词检索', async () => {
@@ -310,7 +307,7 @@ it('Agentic 请求失败时仍可降级关键词检索', async () => {
         { automatic_trigger: false },
         false
     );
-    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
 });
 
 it('Agentic 决策无法解析时不当成有效空列表，仍使用传统检索', async () => {
@@ -325,7 +322,7 @@ it('Agentic 决策无法解析时不当成有效空列表，仍使用传统检�
         false
     );
     expect(retriever.agenticSearch).not.toHaveBeenCalled();
-    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
 });
 
 it('传统检索为空也显式清除之前的事件和实体选择', async () => {
@@ -378,7 +375,7 @@ it.each([true, false])('按实际应用结果显示 Agentic 回执（accepted=%s
     expect(context.chat[0].mes).toBe('Alice');
 });
 
-it('有效空决策也显示已应用回执，不误报未处理', async () => {
+it('空决策显示关键词兜底回执和实际事件数', async () => {
     enableAgentic([]);
     vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
         rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
@@ -386,9 +383,39 @@ it('有效空决策也显示已应用回执，不误报未处理', async () => {
     const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
-        status: 'applied', events: 0, detail: expect.stringContaining('空决策'),
+        status: 'fallback', events: 1, detail: expect.stringContaining('关键词兜底'),
     }));
-    expect(retriever.search).not.toHaveBeenCalled();
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+});
+
+it('关键词开关关闭时，Agentic 空决策仍发起本次关键词兜底并保留增强词', async () => {
+    enableAgentic([]);
+    context.extensionSettings.engram.apiSettings.recallConfig.useKeywordRecall = false;
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: '旧约定',
+        rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', ['旧约定'], { keywordFallback: true, mode: 'keyword' });
+    expect(context.extensionSettings.engram.apiSettings.recallConfig.useKeywordRecall).toBe(false);
+});
+
+it('关键词兜底仍未命中时如实显示，清除旧召回选择后继续', async () => {
+    enableAgentic([]);
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+        rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], recalledEntities: [] });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        status: 'fallback', events: 0, detail: expect.stringContaining('未命中相关事件'),
+    }));
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
+});
+
+it('Agentic 标记为接受但实际返回零事件时仍走关键词兜底', async () => {
+    enableAgentic([{ id: 'event', score: 0.9, reason: '' }]);
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: true });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
 });
 
 it('关闭回执展示不影响有效 Agentic 决策的执行和注入', async () => {
@@ -398,9 +425,9 @@ it('关闭回执展示不影响有效 Agentic 决策的执行和注入', async (
         rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
     vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: true });
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
-    expect(retriever.agenticSearch).toHaveBeenCalledWith([], { query: 'Alice' });
-    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([], [], expect.any(Function));
-    expect(retriever.search).not.toHaveBeenCalled();
+    expect(retriever.agenticSearch).not.toHaveBeenCalled();
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith([{ id: 'event', summary: 'memory' }], [], expect.any(Function));
+    expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
     expect(context.chat[0].mes).toBe('Alice');
 });
 

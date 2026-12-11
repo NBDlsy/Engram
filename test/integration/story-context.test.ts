@@ -421,6 +421,25 @@ describe('有界 Agentic 目录和显式补查', () => {
         const full = { ...context, metadata: { startTime: 0, stepsExecuted: [] }, input: { agenticDirectoryTruncated: false } };
         await new PrepareDirectoryLookup().execute(full); expect(full.metadata).not.toHaveProperty('directoryLookup');
     });
+    it('Agentic 纯空决策在完整目录和禁用显式补查时也跳过中间审阅', async () => {
+        tavern.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = true;
+        tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { allowLookup: false };
+        const task: JobContext = { id: 'empty-retry', trigger: 'auto', config: { previewEnabled: true },
+            input: { agenticDirectoryTruncated: false }, extractedTags: { recall_decision: '{"recalls":[]}' },
+            metadata: { startTime: 0, stepsExecuted: [] } };
+        await new PrepareDirectoryLookup().execute(task);
+        expect(task.config.previewEnabled).toBe(false);
+        expect(task.metadata.directoryLookup).toBeUndefined();
+    });
+
+    it('Agentic 空列表与正文并存时保留正文审阅', async () => {
+        tavern.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = true;
+        const task: JobContext = { id: 'mixed-empty', trigger: 'auto', config: { previewEnabled: true },
+            input: {}, extractedTags: { recall_decision: '{"recalls":[]}', output: '待审阅正文' },
+            metadata: { startTime: 0, stepsExecuted: [] } };
+        await new PrepareDirectoryLookup().execute(task);
+        expect(task.config.previewEnabled).toBe(true);
+    });
     it('不支持协议的模板不能触发补查，即使模型输出了 lookup', async () => {
         const context: JobContext = { id: 'legacy-lookup', trigger: 'manual', config: { previewEnabled: true },
             input: { agenticDirectoryTruncated: true }, extractedTags: { recall_decision: '{"recalls":[],"lookup":"归还怀表"}' },
@@ -429,7 +448,8 @@ describe('有界 Agentic 目录和显式补查', () => {
         expect(context.metadata.directoryLookup).toBeUndefined();
         expect(context.config.previewEnabled).toBe(true);
     });
-    it('补查最多追加一次既有预处理调用，重复补查降级，普通空决策不追加调用', async () => {
+    it('显式补查与空决策复查共用一次追加调用预算', async () => {
+        tavern.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = true;
         vi.spyOn(preprocessor, 'getConfig').mockReturnValue({ enabled: true, autoTrigger: true, preview: false, templateId: 'builtin_agentic_recall' });
         vi.spyOn(notificationService, 'running').mockReturnValue(undefined as any); vi.spyOn(notificationService, 'remove').mockImplementation(() => {});
         const result = (lookup = false) => ({ input: {}, metadata: lookup ? { directoryLookup: '怀表' } : {},
@@ -440,7 +460,7 @@ describe('有界 Agentic 目录和显式补查', () => {
         run.mockClear(); run.mockResolvedValue(result(true) as any);
         expect((await preprocessor.process('归还怀表的约定')).success).toBe(false); expect(run).toHaveBeenCalledTimes(2);
         run.mockClear(); run.mockResolvedValue(result() as any);
-        expect((await preprocessor.process('你好')).agenticRecalls).toEqual([]); expect(run).toHaveBeenCalledTimes(1);
+        expect((await preprocessor.process('你好')).agenticRecalls).toEqual([]); expect(run).toHaveBeenCalledTimes(2);
     });
 });
 

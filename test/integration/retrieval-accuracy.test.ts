@@ -125,6 +125,40 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+describe('Agentic 关键词兜底', () => {
+    it('没有归档候选时仍执行关键词步骤，并如实返回空结果', async () => {
+        config.useKeywordRecall = false;
+        const scan = vi.spyOn(KeywordRetrieveStep.prototype, 'execute');
+        const result = await retriever.search('不存在的记忆', undefined, { keywordFallback: true });
+        expect(scan).toHaveBeenCalledTimes(1);
+        expect(result.nodes).toEqual([]);
+        expect(result.skippedReason).toBeUndefined();
+    });
+
+    it('关闭关键词和开启远程检索时，兜底仍用本地关键词且不改保存配置', async () => {
+        config.useAgenticRAG = true;
+        config.useKeywordRecall = false;
+        config.enableEventKeyword = false;
+        config.useEmbedding = true;
+        config.useRerank = true;
+        await getDbForChat(chatId).events.put(eventNode('fallback-event'));
+        const saved = JSON.parse(JSON.stringify(config));
+        const result = await retriever.search('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
+        expect(result.nodes.map(event => event.id)).toEqual(['fallback-event']);
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+        expect(config).toEqual(saved);
+    });
+
+    it('手动兜底预览复用候选并且不记录召回日志', async () => {
+        config.useKeywordRecall = false;
+        await getDbForChat(chatId).events.put(eventNode('preview-fallback'));
+        const result = await retriever.search('Alice', undefined, { keywordFallback: true, mode: 'keyword', isManualTest: true });
+        expect(result.candidates?.map(event => event.id)).toEqual(['preview-fallback']);
+        expect(RecallLogService.log).not.toHaveBeenCalled();
+    });
+});
+
 describe('类脑共存、保护记录与预算开关', () => {
     it('关闭最终预算时完整透传，不计 Token、不追加阈值或内容去重', async () => {
         config.selection = { enabled: false, eventLimit: 1, entityLimit: 1, maxTokens: 1, minScore: 1 };

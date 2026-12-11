@@ -10,6 +10,10 @@ vi.mock('@/modules/workflow/definitions/PreprocessWorkflow', () => ({
 
 beforeEach(() => {
     vi.restoreAllMocks();
+    vi.mocked(window.SillyTavern.getContext).mockReturnValue({
+        chatId: 'preprocessor-recall',
+        extensionSettings: { engram: { apiSettings: { recallConfig: { useAgenticRAG: true } } } }
+    } as any);
     vi.spyOn(preprocessor, 'getConfig').mockReturnValue({
         enabled: true,
         autoTrigger: true,
@@ -23,10 +27,10 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-async function processDecision(recalls: unknown, output?: string) {
+function decisionContext(recalls: unknown, output?: string) {
     const decision = JSON.stringify({ recalls });
     const raw = '<recall_decision>' + decision + '</recall_decision>';
-    vi.spyOn(WorkflowEngine, 'run').mockResolvedValue({
+    return {
         metadata: {},
         output: output || raw,
         llmResponse: { content: raw },
@@ -34,17 +38,67 @@ async function processDecision(recalls: unknown, output?: string) {
             recall_decision: decision,
             ...(output ? { output } : {})
         }
-    } as any);
+    } as any;
+}
+
+async function processDecision(recalls: unknown, output?: string) {
+    vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(decisionContext(recalls, output));
     return preprocessor.process('原始本轮输入');
 }
 
 describe('Agentic 决策与用户正文的边界', () => {
-    it('有效空列表保留为已解析决策，且不追加 JSON 到用户正文', async () => {
+    it('空决策最多复查一次，仍为空时保留原文供兜底回执使用', async () => {
         const result = await processDecision([]);
         expect(result.success).toBe(true);
         expect(result.agenticRecalls).toEqual([]);
         expect(result.recallDecision).toBe('{"recalls":[]}');
         expect(result.output).toBeNull();
+        expect(WorkflowEngine.run).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(WorkflowEngine.run).mock.calls[1][1]?.input).toMatchObject({
+            directoryQuery: '原始本轮输入', feedback: expect.stringContaining('唯一一次复查')
+        });
+    });
+
+    it('复查命中时使用第二次决策和原始输出', async () => {
+        const recalls = [{ id: 'evt_retry', score: 0.9, reason: '相关约定' }];
+        const first = decisionContext([]); first.extractedTags.query = '旧钟楼约定';
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(first).mockResolvedValueOnce(decisionContext(recalls));
+        const result = await preprocessor.process('原始本轮输入');
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(run.mock.calls[1][1]?.input).toMatchObject({ text: '原始本轮输入', directoryQuery: '旧钟楼约定' });
+        expect(result.agenticRecalls).toEqual(recalls);
+        expect(result.recallDecision).toContain('evt_retry');
+        expect(result.rawOutput).toContain('evt_retry');
+        expect(result.output).toBeNull();
+    });
+
+    it('复查请求失败仍保留首次空决策，允许调用方执行关键词兜底', async () => {
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(decisionContext([])).mockRejectedValueOnce(new Error('network error'));
+        const result = await preprocessor.process('原始本轮输入');
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(result).toMatchObject({ success: true, agenticRecalls: [], recallDecision: '{"recalls":[]}', output: null });
+    });
+
+    it('复查被取消时中止，不把取消当作空决策成功', async () => {
+        vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(decisionContext([])).mockRejectedValueOnce(new Error('UserCancelled'));
+        const result = await preprocessor.process('原始本轮输入');
+        expect(result.success).toBe(false);
+        expect(result.error).toBe('用户取消');
+    });
+
+    it('首次返回时已切换聊天，不再发起复查', async () => {
+        const run = vi.spyOn(WorkflowEngine, 'run').mockImplementationOnce(async () => {
+            vi.mocked(window.SillyTavern.getContext).mockReturnValue({ chatId: 'other-chat' } as any);
+            return decisionContext([]);
+        });
+        expect((await preprocessor.process('原始本轮输入')).success).toBe(false);
+        expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it('未开启 Agentic 时，空列表不增加模型调用', async () => {
+        (window.SillyTavern.getContext() as any).extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = false;
+        await processDecision([]);
+        expect(WorkflowEngine.run).toHaveBeenCalledTimes(1);
     });
 
     it('正常 ID 裁决保留，但纯裁决不成为用户正文', async () => {
@@ -54,6 +108,7 @@ describe('Agentic 决策与用户正文的边界', () => {
         ]);
         expect(result.recallDecision).toContain('evt_valid');
         expect(result.output).toBeNull();
+        expect(WorkflowEngine.run).toHaveBeenCalledTimes(1);
     });
 
     it.each([

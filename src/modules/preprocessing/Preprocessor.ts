@@ -10,6 +10,7 @@
 
 import { SettingsManager } from '@/config/settings';
 import { LogModule, Logger } from '@/core/logger';
+import { RobustJsonParser } from '@/core/utils/JsonParser';
 import { notificationService } from '@/ui/services/NotificationService';
 import type { PreprocessingConfig, PreprocessingResult } from './types';
 import { DEFAULT_PREPROCESSING_CONFIG } from './types';
@@ -84,7 +85,7 @@ class Preprocessor {
             const { WorkflowEngine } = await import('@/modules/workflow/core/WorkflowEngine');
             const { createPreprocessWorkflow } = await import('@/modules/workflow/definitions/PreprocessWorkflow');
             const chatId = getCurrentChatId();
-            const runWorkflow = (directoryQuery?: string) => {
+            const runWorkflow = (directoryQuery?: string, previousDecision?: string) => {
                 if (this.cancelRequested || chatId !== getCurrentChatId()) {throw new Error('UserCancelled');}
                 return WorkflowEngine.run(createPreprocessWorkflow(), {
                 chatId,
@@ -95,7 +96,11 @@ class Preprocessor {
                 },
                 input: {
                     text: userInput,
-                    ...(directoryQuery ? { directoryQuery } : {})
+                    ...(directoryQuery ? { directoryQuery } : {}),
+                    ...(previousDecision ? {
+                        previousOutput: `<recall_decision>${previousDecision}</recall_decision>`,
+                        feedback: '上一次 Agentic 召回为空。这是本轮唯一一次复查，请重新检查当前输入、近期对话和记忆目录中的角色、地点、约定及指代关系。只选择目录中确实相关的事件 ID，不要为凑数量选择无关事件；沿用原有输出格式，不再请求 lookup 补查。'
+                    } : {})
                 },
                 trigger: 'auto'
             });
@@ -105,6 +110,21 @@ class Preprocessor {
                 Logger.info(LogModule.PREPROCESS, '目录不足，执行一次显式补查', { query: context.metadata.directoryLookup });
                 context = await runWorkflow(context.metadata.directoryLookup);
                 if (context.metadata.directoryLookup) {throw new Error('补查后仍无法确定事件，回退本地检索');}
+            } else if (!context.metadata.skipToInjection && SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG) {
+                const decision = context.extractedTags?.recall_decision;
+                const parsed = decision ? RobustJsonParser.parse(decision) : null;
+                if (Array.isArray(parsed?.recalls) && parsed.recalls.length === 0
+                    && !Object.prototype.hasOwnProperty.call(parsed, 'lookup')) {
+                    Logger.info(LogModule.PREPROCESS, 'Agentic 空决策，追加一次复查');
+                    try {
+                        context = await runWorkflow(context.extractedTags?.query?.trim() || userInput, decision);
+                        if (context.metadata.directoryLookup) {throw new Error('复查后仍请求补查，回退本地检索');}
+                    } catch (error) {
+                        if (this.cancelRequested || chatId !== getCurrentChatId()
+                            || (error instanceof Error && error.message === 'UserCancelled')) {throw error;}
+                        Logger.warn(LogModule.PREPROCESS, 'Agentic 空决策复查失败，交由本地检索兜底', error);
+                    }
+                }
             }
             if (this.cancelRequested || chatId !== getCurrentChatId()) {throw new Error('UserCancelled');}
 
@@ -150,7 +170,6 @@ class Preprocessor {
             const recallDecisionRaw = context.extractedTags?.recall_decision;
             if (recallDecisionRaw) {
                 try {
-                    const { RobustJsonParser } = await import('@/core/utils/JsonParser');
                     const parsed = RobustJsonParser.parse(recallDecisionRaw);
                     if (parsed && Object.prototype.hasOwnProperty.call(parsed, 'lookup')) {
                         throw new Error('补查请求不是最终召回决策');

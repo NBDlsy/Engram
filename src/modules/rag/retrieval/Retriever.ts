@@ -38,7 +38,7 @@ export interface RetrievalResult {
     nodes: EventNode[]; // Raw nodes
     candidates?: any[]; // V1.4: 曝露带分数的候选列表供前端装配
     recalledEntities?: any[]; // V1.4: 曝露通过类脑被召回的实体
-    agenticDecisionAccepted?: boolean; // 有效空决策也应阻止传统事件兜底
+    agenticDecisionAccepted?: boolean; // 自动流程还需确认实际召回事件后才应用。
     skippedReason?: string; // V1.4.4: 召回短路原因（如无可召回对象）
     selectionStats?: RecallSelectionStats;
     filteredRecalls?: FilteredRecallItem[];
@@ -137,7 +137,7 @@ class Retriever {
     async search(
         userInput: string,
         unifiedQueries?: string[],
-        options?: { skipContext?: boolean; mode?: string; isManualTest?: boolean }
+        options?: { skipContext?: boolean; mode?: string; isManualTest?: boolean; keywordFallback?: boolean }
     ): Promise<RetrievalResult> {
         Logger.debug(LogModule.RAG_INJECT, '>>> Retriever.search 被调用 <<<', {
             input: userInput.substring(0, 20),
@@ -146,7 +146,12 @@ class Retriever {
         });
 
         const apiSettings = SettingsManager.get('apiSettings');
-        const recallConfig = apiSettings?.recallConfig || DEFAULT_RECALL_CONFIG;
+        const configuredRecall = apiSettings?.recallConfig || DEFAULT_RECALL_CONFIG;
+        // Agentic 空决策的兜底仅作用于本次请求，复用既有关键词、类脑和预算流程。
+        const recallConfig = options?.keywordFallback ? {
+            ...configuredRecall, useKeywordRecall: true, enableEventKeyword: true,
+            useEmbedding: false, useRerank: false, useAgenticRAG: false
+        } : configuredRecall;
 
         // 本轮输入保持独立；背景交给各检索步骤按独立预算处理。
         const scanContext = !options?.skipContext && recallConfig.useKeywordRecall
@@ -168,7 +173,7 @@ class Retriever {
         // 可召回对象定义：存在已向量化事件，或存在已归档条目（事件/实体）
         const chatId = getCurrentChatId();
         const db = chatId ? tryGetDbForChat(chatId) : null;
-        if (db) {
+        if (db && !options?.keywordFallback) {
             try {
                 // 更稳健的计数检查，优先尝试 count()，回退到 toArray().length
                 const getCount = async (coll: any) => {
@@ -201,7 +206,8 @@ class Retriever {
         // 向量检索或关键词检索 (均走 RetrievalWorkflow)
         if (recallConfig.enabled || recallConfig.useKeywordRecall) {
             return this.hybridSearch(userInput, unifiedQueries, recallConfig, {
-                scanContext, intentContext, chatId, mode: options?.mode, isManualTest: options?.isManualTest, storyState: story.state, storyReplay: story.stats
+                scanContext, intentContext, chatId, mode: options?.keywordFallback ? 'keyword' : options?.mode,
+                isManualTest: options?.isManualTest, storyState: story.state, storyReplay: story.stats
             });
         }
 

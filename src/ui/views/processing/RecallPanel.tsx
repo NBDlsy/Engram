@@ -95,48 +95,47 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                     return;
                 }
                 const recalls = result.agenticRecalls;
-                if (!Array.isArray(recalls)) {
-                    notificationService.warning('预处理完成但未产生召回决策', 'Agentic RAG');
-                    return;
+                if (Array.isArray(recalls) && recalls.length > 0) {
+                    const preview = await retriever.agenticSearch(recalls, {
+                        query: testQuery, isManualTest: true, mode: 'agentic'
+                    });
+                    if (getCurrentChatId() !== previewChatId) {return;}
+                    if (preview.agenticDecisionAccepted !== false && preview.nodes.length > 0) {
+                        setCurrentRecalls(recalls);
+                        setCurrentEntities(preview.recalledEntities || []);
+                        setIsModalOpen(true);
+                        return;
+                    }
                 }
-                const preview = await retriever.agenticSearch(recalls, {
-                    query: testQuery, isManualTest: true, mode: 'agentic'
-                });
-                if (getCurrentChatId() !== previewChatId) {return;}
-                if (preview.agenticDecisionAccepted === false) {
-                    notificationService.warning('召回事件与当前记忆不匹配，请重新选择', 'Agentic RAG');
-                    return;
-                }
-                setCurrentRecalls(recalls);
-                setCurrentEntities(preview.recalledEntities || []);
-                setIsModalOpen(true);
-            } else {
-                // 普通（向量/混合）模式：先进行标准检索
-                const searchResult = await retriever.search(testQuery, undefined, { skipContext: true, isManualTest: true });
-                if (getCurrentChatId() !== previewChatId) {return;}
-                const candidates = searchResult.candidates || [];
-                const recalledEntities = searchResult.recalledEntities || [];
-
-                if (searchResult.skippedReason) {
-                    notificationService.info(searchResult.skippedReason, 'RAG 冷启动保护');
-                    return;
-                }
-
-                if (candidates.length === 0 && recalledEntities.length === 0) {
-                    notificationService.warning('检索未命中任何事件或实体', 'RAG');
-                    return;
-                }
-                // 把检索返回的带分数的 candidate 元素组装为相同的结构格式供 Modal 消费
-                const pseudoRecalls: AgenticRecall[] = candidates.map(c => ({
-                    id: c.id,
-                    reason: c.reason || (c.rerankScore != null ? 'Rerank 优化命中' : c.keywordScore != null ? '关键词命中' : '向量检索 (TopK) 命中'),
-                    score: c.hybridScore ?? c.rerankScore ?? c.embeddingScore ?? 0
-                }));
-
-                setCurrentRecalls(pseudoRecalls);
-                setCurrentEntities(recalledEntities);
-                setIsModalOpen(true);
             }
+            // 普通模式执行标准检索；Agentic 没有可用事件时执行关键词兜底。
+            const searchResult = await retriever.search(testQuery, undefined, {
+                skipContext: true, isManualTest: true,
+                ...(isAgenticMode ? { keywordFallback: true, mode: 'keyword' } : {})
+            });
+            if (getCurrentChatId() !== previewChatId) {return;}
+            const candidates = searchResult.candidates || [];
+            const recalledEntities = searchResult.recalledEntities || [];
+
+            if (searchResult.skippedReason) {
+                notificationService.info(searchResult.skippedReason, 'RAG 冷启动保护');
+                return;
+            }
+
+            if (candidates.length === 0 && recalledEntities.length === 0) {
+                notificationService.warning('检索未命中任何事件或实体', 'RAG');
+                return;
+            }
+            // 把检索返回的带分数的 candidate 元素组装为相同的结构格式供 Modal 消费
+            const pseudoRecalls: AgenticRecall[] = candidates.map(c => ({
+                id: c.id,
+                reason: c.reason || (c.rerankScore != null ? 'Rerank 优化命中' : c.keywordScore != null ? '关键词命中' : '向量检索 (TopK) 命中'),
+                score: c.hybridScore ?? c.rerankScore ?? c.embeddingScore ?? 0
+            }));
+
+            setCurrentRecalls(pseudoRecalls);
+            setCurrentEntities(recalledEntities);
+            setIsModalOpen(true);
         } catch {
             notificationService.error('召回预览执行失败，请查阅控制台报错', 'RAG');
         } finally {

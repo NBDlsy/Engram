@@ -394,35 +394,41 @@ class Injector {
                 if (shouldTriggerRecall) {
                     try {
                         let ragHandled = false;
+                        let keywordFallback = recallConfig.useAgenticRAG && preprocessResult?.success === true
+                            && (!Array.isArray(preprocessResult.agenticRecalls) || preprocessResult.agenticRecalls.length === 0);
+                        if (keywordFallback) {
+                            if (decisionReceipt) {decisionReceipt.detail = 'Agentic 未产生可用事件决策，执行关键词兜底。';}
+                            Logger.info(LogModule.RAG_INJECT, 'Agentic 未产生可用事件决策，执行关键词兜底');
+                        }
 
-                        // 有效的空列表也是 Agentic 决策；仅异常或无效 ID 才回退事件检索。
+                        // 只有实际召回事件才算应用；空决策必须先执行关键词兜底。
                         if (recallConfig.useAgenticRAG && preprocessResult?.success
-                            && Array.isArray(preprocessResult.agenticRecalls)) {
+                            && Array.isArray(preprocessResult.agenticRecalls) && preprocessResult.agenticRecalls.length > 0) {
                             try {
                                 const agenticResult = await retriever.agenticSearch(
                                     preprocessResult.agenticRecalls, { query: userInput }
                                 );
                                 if (!isCurrent()) {return;}
                                 const accepted = agenticResult.agenticDecisionAccepted ?? agenticResult.nodes.length > 0;
-                                if (accepted) {
+                                if (accepted && agenticResult.nodes.length > 0) {
                                     if (!await this.applyRecallResult(agenticResult, isCurrent)) {return;}
                                     ragHandled = true;
                                     if (decisionReceipt) {
                                         decisionReceipt.status = 'applied';
                                         decisionReceipt.events = agenticResult.nodes.length;
-                                        decisionReceipt.detail = agenticResult.nodes.length
-                                            ? `本轮决策已应用，注入 ${agenticResult.nodes.length} 条事件。`
-                                            : '本轮为空决策，已按有效决策处理，未补入关键词事件。';
+                                        decisionReceipt.detail = `本轮决策已应用，注入 ${agenticResult.nodes.length} 条事件。`;
                                     }
                                     Logger.info(LogModule.RAG_INJECT, 'Agentic 召回决策已应用', {
                                         events: agenticResult.nodes.length,
                                         entities: agenticResult.recalledEntities?.length || 0
                                     });
                                 } else {
+                                    keywordFallback = true;
                                     if (decisionReceipt) {decisionReceipt.detail = '决策中的事件 ID 无效，未采用该决策。';}
                                     Logger.warn(LogModule.RAG_INJECT, 'Agentic ID 无效，尝试传统检索');
                                 }
                             } catch (error) {
+                                keywordFallback = true;
                                 if (decisionReceipt) {decisionReceipt.detail = 'Agentic 召回失败，未采用该决策。';}
                                 Logger.warn(LogModule.RAG_INJECT, 'Agentic 召回失败，尝试传统检索', error);
                             }
@@ -430,14 +436,18 @@ class Injector {
 
                         if (!isCurrent()) {return;}
                         if (!ragHandled && (recallConfig.enabled || recallConfig.useKeywordRecall)) {
-                            const recallResult = await retriever.search(
-                                userInput, queries.length > 0 ? queries : undefined
-                            );
+                            const enhancedQueries = queries.length > 0 ? queries : undefined;
+                            const recallResult = keywordFallback
+                                ? await retriever.search(userInput, enhancedQueries, { keywordFallback: true, mode: 'keyword' })
+                                : await retriever.search(userInput, enhancedQueries);
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
                             if (decisionReceipt) {
                                 decisionReceipt.status = 'fallback';
                                 decisionReceipt.events = recallResult.nodes.length;
-                                decisionReceipt.detail = `本轮决策未采用，已使用普通检索，注入 ${recallResult.nodes.length} 条事件。`;
+                                decisionReceipt.detail = keywordFallback
+                                    ? `Agentic 未召回事件，已执行关键词兜底，${recallResult.nodes.length
+                                        ? `注入 ${recallResult.nodes.length} 条事件。` : '未命中相关事件。'}`
+                                    : `本轮决策未采用，已使用普通检索，注入 ${recallResult.nodes.length} 条事件。`;
                             }
                             Logger.info(LogModule.RAG_INJECT, '传统召回结果已应用', {
                                 events: recallResult.nodes.length,
