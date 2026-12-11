@@ -499,6 +499,27 @@ describe('新安装和模板能力不覆盖目录开关', () => {
         expect(task.metadata.directoryLookupSupported).toBe(false);
     });
 
+    it.each([false, true])('自定义模板无目录宏时自动补入，有目录宏时不重复（hasMacro=%s）', async hasMacro => {
+        tavern.extensionSettings.engram.apiSettings.promptTemplates = [{ id: 'custom-directory', name: '自定义召回',
+            category: 'preprocessing', enabled: true, systemPrompt: '按目录选择事件。',
+            userPromptTemplate: hasMacro ? '{{userInput}}\n{{engramIndex}}' : '{{userInput}}' }];
+        const task = context('custom-directory');
+        await new FetchContext().execute(task);
+        await new BuildPrompt({ category: 'preprocessing' }).execute(task);
+        expect((task.prompt?.user.match(/<record /g) || []).length).toBe(3);
+        expect(task.prompt?.user).toContain('lookup_allowed="false"');
+        expect(task.metadata.directoryLookupSupported).toBe(false);
+    });
+
+    it('未开启 Agentic 时不向自定义正文模板补入目录', async () => {
+        tavern.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = false;
+        tavern.extensionSettings.engram.apiSettings.promptTemplates = [{ id: 'plain', name: '正文', category: 'preprocessing',
+            enabled: true, systemPrompt: '', userPromptTemplate: '{{userInput}}' }];
+        const task = context('plain'); task.input.engramIndex = '<record id="irrelevant" />';
+        await new BuildPrompt({ category: 'preprocessing' }).execute(task);
+        expect(task.prompt?.user).toBe('归还怀表');
+    });
+
     it('只有手动完整模式才忽略数量和 Token 限额', async () => {
         tavern.extensionSettings.engram.apiSettings.recallConfig.agenticIndex = { mode: 'full', maxRecords: 1, maxTokens: 1 };
         const task = context('builtin_query_enhance');

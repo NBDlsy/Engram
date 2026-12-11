@@ -79,6 +79,21 @@ describe('Agentic 决策与用户正文的边界', () => {
         expect(result).toMatchObject({ success: true, agenticRecalls: [], recallDecision: '{"recalls":[]}', output: null });
     });
 
+    it('复查未再次输出 query 时保留首次增强词，供关键词兜底使用', async () => {
+        const first = decisionContext([]); first.extractedTags.query = '钟楼的归还约定';
+        vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(first).mockResolvedValueOnce(decisionContext([]));
+        const result = await preprocessor.process('接着说');
+        expect(result.query).toBe('钟楼的归还约定');
+        expect(result).toMatchObject({ success: true, agenticRecalls: [], agenticRetried: true });
+    });
+
+    it('复查审阅时明确清空 query，不恢复首次增强词', async () => {
+        const first = decisionContext([]); first.extractedTags.query = '钟楼的归还约定';
+        const reviewed = decisionContext([]); reviewed.extractedTags.query = '';
+        vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(first).mockResolvedValueOnce(reviewed);
+        expect((await preprocessor.process('接着说')).query).toBeNull();
+    });
+
     it('复查被取消时中止，不把取消当作空决策成功', async () => {
         vi.spyOn(WorkflowEngine, 'run').mockResolvedValueOnce(decisionContext([])).mockRejectedValueOnce(new Error('UserCancelled'));
         const result = await preprocessor.process('原始本轮输入');

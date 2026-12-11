@@ -106,8 +106,11 @@ class Preprocessor {
             });
             };
             let context = await runWorkflow();
+            const initialQuery = context.extractedTags?.query;
+            let agenticRetried = false;
             if (context.metadata.directoryLookup) {
                 Logger.info(LogModule.PREPROCESS, '目录不足，执行一次显式补查', { query: context.metadata.directoryLookup });
+                agenticRetried = true;
                 context = await runWorkflow(context.metadata.directoryLookup);
                 if (context.metadata.directoryLookup) {throw new Error('补查后仍无法确定事件，回退本地检索');}
             } else if (!context.metadata.skipToInjection && SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG) {
@@ -116,6 +119,7 @@ class Preprocessor {
                 if (Array.isArray(parsed?.recalls) && parsed.recalls.length === 0
                     && !Object.prototype.hasOwnProperty.call(parsed, 'lookup')) {
                     Logger.info(LogModule.PREPROCESS, 'Agentic 空决策，追加一次复查');
+                    agenticRetried = true;
                     try {
                         context = await runWorkflow(context.extractedTags?.query?.trim() || userInput, decision);
                         if (context.metadata.directoryLookup) {throw new Error('复查后仍请求补查，回退本地检索');}
@@ -162,7 +166,8 @@ class Preprocessor {
             }
 
             // Construct Result (Normal Flow)
-            const query = context.extractedTags?.query || null;
+            const query = context.extractedTags?.query !== undefined
+                ? context.extractedTags.query || null : initialQuery || null;
             const rawOutput = context.llmResponse?.content || '';
 
             // Agentic RAG: 解析 <recall_decision> JSON
@@ -203,6 +208,7 @@ class Preprocessor {
 
             return {
                 agenticRecalls,
+                ...(agenticRetried ? { agenticRetried } : {}),
                 recallDecision: hasRecallOutput ? recallDecisionRaw || rawOutput : undefined,
                 output: output,
                 processingTime,

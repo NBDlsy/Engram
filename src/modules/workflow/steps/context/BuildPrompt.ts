@@ -167,6 +167,12 @@ export class BuildPrompt implements IStep {
                 userPrompt = userPrompt.split(key).join(value);
             }
         }
+        if (category === 'preprocessing' && SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG
+            && contextData.engramIndex && !template.userPromptTemplate.includes('{{engramIndex}}')
+            && !template.systemPrompt.includes('{{engramIndex}}')) {
+            userPrompt += '\n\n【本轮可查阅的记忆目录，仅选择其中相关的事件 ID】\n' + contextData.engramIndex;
+            Logger.warn('BuildPrompt', '召回模板未包含 {{engramIndex}}，已自动补入本轮记忆目录');
+        }
         if (contextData.engramCurrentContext && !template.userPromptTemplate.includes('{{engramCurrentContext}}')
             && !template.systemPrompt.includes('{{engramCurrentContext}}')) {
             userPrompt += '\n\n【当前剧情状态，计划时间与实际时间推进分别判断】\n' + contextData.engramCurrentContext;

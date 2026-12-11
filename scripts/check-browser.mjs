@@ -158,7 +158,7 @@ const server = createServer((req, res) => {
                     window.__decisionCalls++;
                     window.__decisionRequests.push(options.ordered_prompts || []);
                     if (window.__holdDecision) {return new Promise(resolve => {window.__releaseDecision = resolve;});}
-                    return window.__decisionOutput;
+                    return window.__decisionOutputs?.length ? window.__decisionOutputs.shift() : window.__decisionOutput;
                 } };
                 ${decisionNative || decisionRegexOnly ? `
                     window.__decisionDisplayCalls = [];
@@ -324,6 +324,8 @@ try {
         { name: '中等窗口宿主样式下功能指南换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, width: 1024 },
         { name: '窄屏宿主样式下功能指南正文与列表换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, mobile: true },
         { name: '聊天召回决策展示、空决策及旧请求隔离', query: '?decision-display=1', decisionDisplay: true },
+        { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
+        { name: '窄屏 Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true, mobile: true },
         { name: '窄屏聊天召回决策展示与消息重绘', query: '?decision-display=1', decisionDisplay: true, mobile: true },
         { name: '酒馆正则聊天召回决策展示与回忆录折叠', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true },
         { name: '窄屏酒馆正则聊天召回决策展示与回忆录折叠', query: '?decision-display=1&decision-native=1', decisionDisplay: true, decisionNative: true, mobile: true },
@@ -610,7 +612,13 @@ try {
                         const db = request.result;
                         const tx = db.transaction(${scenario.brainState ? "['events', 'entities']" : "'events'"}, 'readwrite');
                         tx.objectStore('events').put({ id: 'receipt-event', summary: '钟楼里的旧约定', timestamp: 1,
-                            level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                            level: 0, is_archived: true, is_embedded: false, significance_score: 0.5
+                            ${scenario.firstSend ? ", structured_kv: { event: '初次约定', role: ['Alice'], location: ['钟楼'] }" : ''} });
+                        ${scenario.firstSend ? `for (let index = 0; index < 5; index++) {
+                            tx.objectStore('events').put({ id: 'first-extra-' + index, summary: '钟楼里的旧约定 ' + index,
+                                timestamp: index + 2, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5,
+                                structured_kv: { event: '约定 ' + index, role: ['Alice'], location: ['钟楼'] } });
+                        }` : ''}
                         ${scenario.brainState ? `tx.objectStore('entities').put({ id: 'brain-entity', name: 'Alice', type: 'char', aliases: [],
                             profile: { identity: 'A 的人物' }, description: 'Alice 的设定', is_archived: false, last_updated_at: 1 });` : ''}
                         ${scenario.freshBuiltin ? `for (let index = 0; index < 40; index++) {
@@ -639,6 +647,35 @@ try {
                     await fireDecisionEvent('user_message_rendered', [0]);
                     await fireDecisionEvent('GENERATION_AFTER_COMMANDS', ['normal', { automatic_trigger: false }, false]);
                 };
+                if (scenario.firstSend) {
+                    const empty = '<recall_decision>{"recalls":[]}</recall_decision>';
+                    const selected = '<recall_decision>' + JSON.stringify({ recalls: ['receipt-event',
+                        ...Array.from({ length: 5 }, (_, index) => 'first-extra-' + index)]
+                        .map(id => ({ id, score: 0.9, reason: '相关的旧约定' })) }) + '</recall_decision>';
+                    await evaluate(`window.__decisionOutputs = ${JSON.stringify([empty, selected])}`);
+                    await makeQuestion('Alice 在钟楼里的旧约定', empty);
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 2, '首次空决策应在同一次发送中复查');
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 6 条事件');
+                    assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('自动复查一次')`));
+                    assert.equal(await evaluate(`(window.__decisionRequests[0].find(prompt => prompt.role === 'user').content.match(/<record /g) || []).length`), 6, '旧模板首次请求也必须带目录');
+                    await evaluate(`window.SillyTavern.getContext().chat = []`);
+                    await fireDecisionEvent('message_deleted', [0]);
+                    await evaluate(`window.__decisionOutputs = ${JSON.stringify([empty, empty])}`);
+                    await makeQuestion('Alice 在钟楼里的旧约定', empty);
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'fallback'`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 4, '删除后立即重发不能被旧处理锁跳过');
+                    assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('关键词兜底')`));
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 未采用，已兜底 · 6 条事件');
+                    await evaluate(`window.SillyTavern.getContext().chat = []`);
+                    await fireDecisionEvent('message_deleted', [0]);
+                    await makeQuestion('Alice 在钟楼里的旧约定', selected);
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    assert.equal(await evaluate('window.__decisionCalls'), 5);
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 if (scenario.brainState) {
                     const raw = '<recall_decision>{"recalls":[{"id":"receipt-event","score":0.9,"reason":"相关"}]}</recall_decision>';
                     const readBrain = () => evaluate(`new Promise((resolve, reject) => {

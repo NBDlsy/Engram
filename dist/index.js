@@ -1,1 +1,1 @@
-import './index-1.5.23.js';
+import './index-1.5.24.js';

@@ -41,6 +41,8 @@ export interface PreprocessingResult {
     recalledIds?: string[];
     /** Agentic RAG: <recall_decision> 解析结果 */
     agenticRecalls?: AgenticRecall[];
+    /** 本轮是否追加过一次 Agentic 自动复查或显式补查，仅用于处理回执。 */
+    agenticRetried?: boolean;
     /** 本轮最终召回决策原文，仅用于展示，不作为用户正文注入 */
     recallDecision?: string;
     /** 处理耗时 (ms) */

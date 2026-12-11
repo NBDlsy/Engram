@@ -88,13 +88,21 @@ class Injector {
                 Logger.info(LogModule.RAG_INJECT, '用户消息被编辑，标记召回缓存失效', { msgIndex });
             }
         });
+        EventBus.on(TavernEventType.MESSAGE_DELETED, async () => {
+            // 删除后立即重发也必须重新处理；旧任务及其延迟解锁不能影响新请求。
+            this.processingTask?.cancel();
+            this.generationEpoch++;
+            this.isProcessing = false;
+            this.cacheInvalid = true;
+            await MacroService.refreshEngramCache([], []);
+        });
         const refreshStory = async () => {
             if (SettingsManager.get('apiSettings')?.recallConfig?.storyContext?.enabled === false) {return;}
             this.cacheInvalid = true;
             await MacroService.refreshEngramCache();
         };
         for (const event of [TavernEventType.CHARACTER_MESSAGE_RENDERED, TavernEventType.GENERATION_ENDED,
-            TavernEventType.MESSAGE_EDITED, TavernEventType.MESSAGE_DELETED, TavernEventType.MESSAGE_SWIPED]) {
+            TavernEventType.MESSAGE_EDITED, TavernEventType.MESSAGE_SWIPED]) {
             EventBus.on(event, refreshStory);
         }
 
@@ -513,6 +521,9 @@ class Injector {
                     }
                 }
                 if (decisionReceipt) {
+                    if (preprocessResult?.agenticRetried) {
+                        decisionReceipt.detail = '本轮已自动复查一次。' + decisionReceipt.detail;
+                    }
                     if (targetSource === 'chat') {
                         recallDecisionDisplay.record(chatId, lastMessage, decisionReceipt);
                     } else {
