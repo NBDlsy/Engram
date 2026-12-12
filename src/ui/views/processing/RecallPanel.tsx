@@ -12,13 +12,20 @@ interface RecallPanelProps {
 import { scanEntities, scanEvents } from '@/modules/memory/EntityScanner';
 import { preprocessor } from '@/modules/preprocessing';
 import type { AgenticRecall } from '@/modules/preprocessing/types';
-import { retriever } from '@/modules/rag/retrieval/Retriever';
+import { retriever, type RetrievalResult } from '@/modules/rag/retrieval/Retriever';
 import { rerankService } from '@/modules/rag/retrieval/Reranker';
 import { getCurrentChatId, MacroService } from '@/integrations/tavern';
 import { useMemoryStore } from '@/state/memoryStore';
 import { notificationService } from '@/ui/services/NotificationService';
 import { RecallDecisionModal } from '@/ui/views/review/RecallDecisionModal';
 import { BrainCircuit, Database, History, Loader2, Play, Search, Zap } from 'lucide-react';
+
+/** 预览和确认使用实际入选列表，避免继续展示被数量上限过滤的模型候选。 */
+function selectedAgenticRecalls(result: RetrievalResult): AgenticRecall[] {
+    return (result.candidates || []).map(candidate => ({
+        id: candidate.id, score: candidate.embeddingScore ?? candidate.hybridScore ?? 0, reason: candidate.reason || ''
+    }));
+}
 
 export const RecallPanel: React.FC<RecallPanelProps> = ({
     recallConfig,
@@ -101,7 +108,7 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                     });
                     if (getCurrentChatId() !== previewChatId) {return;}
                     if (preview.agenticDecisionAccepted !== false && preview.nodes.length > 0) {
-                        setCurrentRecalls(recalls);
+                        setCurrentRecalls(selectedAgenticRecalls(preview));
                         setCurrentEntities(preview.recalledEntities || []);
                         setIsModalOpen(true);
                         return;
@@ -314,6 +321,7 @@ export const RecallPanel: React.FC<RecallPanelProps> = ({
                             notificationService.warning('所选事件已不可用，请重新选择', 'RAG');
                             return;
                         }
+                        setCurrentRecalls(selectedAgenticRecalls(searchResult));
                         await MacroService.refreshCacheWithNodes(searchResult.nodes, searchResult.recalledEntities || []);
                         if (getCurrentChatId() !== recallChatId) {return;}
                         setCurrentEntities(searchResult.recalledEntities || []);

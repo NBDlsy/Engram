@@ -324,6 +324,8 @@ try {
         { name: '中等窗口宿主样式下功能指南换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, width: 1024 },
         { name: '窄屏宿主样式下功能指南正文与列表换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, mobile: true },
         { name: '聊天召回决策展示、空决策及旧请求隔离', query: '?decision-display=1', decisionDisplay: true },
+        { name: 'Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true },
+        { name: '窄屏 Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true, mobile: true },
         { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
         { name: '窄屏 Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true, mobile: true },
         { name: '窄屏聊天召回决策展示与消息重绘', query: '?decision-display=1', decisionDisplay: true, mobile: true },
@@ -619,6 +621,10 @@ try {
                                 timestamp: index + 2, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5,
                                 structured_kv: { event: '约定 ' + index, role: ['Alice'], location: ['钟楼'] } });
                         }` : ''}
+                        ${scenario.agenticLimit ? `for (let index = 0; index < 22; index++) {
+                            tx.objectStore('events').put({ id: 'limit-extra-' + index, summary: '历史约定 ' + index,
+                                timestamp: index + 2, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
+                        }` : ''}
                         ${scenario.brainState ? `tx.objectStore('entities').put({ id: 'brain-entity', name: 'Alice', type: 'char', aliases: [],
                             profile: { identity: 'A 的人物' }, description: 'Alice 的设定', is_archived: false, last_updated_at: 1 });` : ''}
                         ${scenario.freshBuiltin ? `for (let index = 0; index < 40; index++) {
@@ -647,6 +653,28 @@ try {
                     await fireDecisionEvent('user_message_rendered', [0]);
                     await fireDecisionEvent('GENERATION_AFTER_COMMANDS', ['normal', { automatic_trigger: false }, false]);
                 };
+                if (scenario.agenticLimit) {
+                    await evaluate(`(() => { const config = window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig;
+                        config.selection = { enabled: true, eventLimit: 20, maxTokens: 1, minScore: 1 };
+                        config.brainRecall = { ...config.brainRecall, workingLimit: 20, shortTermLimit: 20 }; })()`);
+                    for (const count of [21, 23]) {
+                        await evaluate(`window.SillyTavern.getContext().chat = []`);
+                        await fireDecisionEvent('message_deleted', [0]);
+                        const recalls = ['receipt-event', ...Array.from({ length: count - 1 }, (_, index) => 'limit-extra-' + index)]
+                            .map((id, index) => ({ id, score: 0.99 - index / 100, reason: '本轮相关事件' }));
+                        const raw = '<recall_decision>' + JSON.stringify({ recalls }) + '</recall_decision>';
+                        await makeQuestion('检查最终事件上限 ' + count, raw);
+                        await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                        assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 20 条事件');
+                        assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('过滤 ${count - 20} 条')`));
+                        assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.events`), 20);
+                        assert.equal(await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls.length`), count, '保留完整模型原始决策用于核对');
+                    }
+                    assert.equal(await evaluate('window.__decisionCalls'), 2, '超限由本地截断，不追加模型调用');
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 if (scenario.firstSend) {
                     const empty = '<recall_decision>{"recalls":[]}</recall_decision>';
                     const selected = '<recall_decision>' + JSON.stringify({ recalls: ['receipt-event',

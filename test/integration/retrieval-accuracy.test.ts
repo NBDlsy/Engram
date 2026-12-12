@@ -160,6 +160,44 @@ describe('Agentic 关键词兜底', () => {
 });
 
 describe('类脑共存、保护记录与预算开关', () => {
+    it.each([21, 23])('Agentic 模型返回 %s 条时，最终事件上限 20 必须保留得分最高的 20 条', async count => {
+        config.useAgenticRAG = true;
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 20, shortTermLimit: 20 };
+        config.selection = { enabled: true, eventLimit: 20, minScore: 1, maxTokens: 1 };
+        const events = Array.from({ length: count }, (_, index) => eventNode(`limit-${index}`));
+        await getDbForChat(chatId).events.bulkPut(events);
+        const result = await retriever.agenticSearch(events.map((event, index) => ({
+            id: event.id, score: (index + 1) / 100, reason: '模型选择'
+        })), { query: 'Bob' });
+        const expected = events.slice(-20).reverse().map(event => event.id);
+        expect(result.nodes.map(event => event.id)).toEqual(expected);
+        expect(result.entries).toHaveLength(20);
+        expect(result.candidates).toHaveLength(20);
+        expect(result.selectionStats?.filteredCounts['超过最终事件数量']).toBe(count - 20);
+        expect(result.filteredRecalls?.filter(item => item.reason === '超过最终事件数量')).toHaveLength(count - 20);
+        expect(vi.mocked(RecallLogService.log).mock.calls.at(-1)?.[0].results).toHaveLength(20);
+    });
+
+    it('Agentic 数量上限在有效 ID 去重后应用，不让缺失 ID 或重复 ID 占名额', async () => {
+        config.selection = { eventLimit: 20, maxTokens: 0 };
+        const events = Array.from({ length: 21 }, (_, index) => eventNode(`unique-${index}`));
+        await getDbForChat(chatId).events.bulkPut(events);
+        const recalls = events.map((event, index) => ({ id: event.id, score: 0.9 - index / 100, reason: '' }));
+        const result = await retriever.agenticSearch([{ id: 'missing-id', score: 1, reason: '' },
+            recalls[0], ...recalls], { query: 'Bob' });
+        expect(result.nodes.map(event => event.id)).toEqual(events.slice(0, 20).map(event => event.id));
+        expect(result.selectionStats?.filteredCounts['超过最终事件数量']).toBe(1);
+    });
+
+    it.each([{ enabled: false, eventLimit: 20 }, { enabled: true, eventLimit: 0 }])(
+        'Agentic 显式关闭数量限制时保留旧行为：%j', async selection => {
+            config.selection = { ...selection, maxTokens: 1 };
+            const events = Array.from({ length: 23 }, (_, index) => eventNode(`unlimited-${index}`));
+            await getDbForChat(chatId).events.bulkPut(events);
+            const result = await retriever.agenticSearch(events.map(event => ({ id: event.id, score: 0.9, reason: '' })), { query: 'Bob' });
+            expect(result.nodes).toHaveLength(23);
+        }
+    );
     it('关闭最终预算时完整透传，不计 Token、不追加阈值或内容去重', async () => {
         config.selection = { enabled: false, eventLimit: 1, entityLimit: 1, maxTokens: 1, minScore: 1 };
         const candidates = ['one', 'two'].map(id => ({ id, summary: '重复摘要', node: eventNode(id), keywordScore: 0.1 }));
@@ -180,9 +218,9 @@ describe('类脑共存、保护记录与预算开关', () => {
         expect(context.data!.candidates).toHaveLength(1);
         expect(context.data!.filteredRecalls[0].reason).toBe('超过最终事件数量');
     });
-    it('Agentic 选择超过类脑容量时仍全部保留，旧缓存不能带入其他事件', async () => {
+    it('Agentic 在最终事件上限内绕过类脑容量，旧缓存不能带入其他事件', async () => {
         config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 1, shortTermLimit: 2 };
-        config.selection = { eventLimit: 1, maxTokens: 1, minScore: 1 };
+        config.selection = { eventLimit: 24, maxTokens: 1, minScore: 1 };
         config.useAgenticRAG = true;
         const events = Array.from({ length: 24 }, (_, index) => eventNode('agentic-' + index));
         await getDbForChat(chatId).events.bulkPut(events);
@@ -764,12 +802,13 @@ describe('第二阶段相关性与关联筛选', () => {
         expect(result.filteredRecalls?.some(item => item.reason === '重复事件内容')).toBe(true);
     });
 
-    it('锁定记录与有效 Agentic 事件不被本地阈值、数量和预算否决', async () => {
+    it('有效 Agentic 事件遵守数量上限，但不被本地阈值和 Token 预算否决', async () => {
         config.selection = { eventLimit: 1, maxTokens: 1, minScore: 1 };
         const one = eventNode('one'); one.is_locked = true;
         await getDbForChat(chatId).events.bulkPut([one, eventNode('two')]);
         const keyword = await retriever.search('Alice', undefined, { skipContext: true });
         expect(keyword.nodes.map(event => event.id)).toEqual(['one']);
+        config.selection.eventLimit = 2;
         const agentic = await retriever.agenticSearch([
             { id: 'one', score: 0.2, reason: '需要核对的旧事实' },
             { id: 'two', score: 0.1, reason: '必要背景' }

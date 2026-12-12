@@ -68,6 +68,23 @@ afterEach(() => {
 });
 const send = () => handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
 
+it.each([21, 23])('实际发送中模型返回 %s 条，回执、宏注入和结果均限制为 20 条', async count => {
+    tavern.extensionSettings.engram.apiSettings.recallConfig.selection = { enabled: true, eventLimit: 20, maxTokens: 1 };
+    const extra = Array.from({ length: count }, (_, index) => ({ ...events[0], id: `receipt-limit-${index}`, summary: `约定 ${index}` }));
+    await getDbForChat(chatId).events.bulkPut(extra);
+    const recalls = extra.map((event, index) => ({ id: event.id, score: 0.99 - index / 100, reason: '模型选择' }));
+    const decision = JSON.stringify({ recalls });
+    vi.spyOn(llmAdapter, 'generate').mockResolvedValue({ success: true, content: `<recall_decision>${decision}</recall_decision>` });
+    const apply = vi.spyOn(MacroService, 'refreshCacheWithNodes');
+    await send();
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0][0].map(event => event.id)).toEqual(extra.slice(0, 20).map(event => event.id));
+    expect(recallDecisionDisplay.record).toHaveBeenCalledWith(chatId, tavern.chat[0], expect.objectContaining({
+        decision, status: 'applied', events: 20, detail: expect.stringContaining(`过滤 ${count - 20} 条`)
+    }));
+    expect(llmAdapter.generate).toHaveBeenCalledTimes(1);
+});
+
 it('首次为空后自动复查命中六条，旧自定义模板的两次请求都包含目录', async () => {
     const generate = vi.spyOn(llmAdapter, 'generate')
         .mockResolvedValueOnce({ success: true, content: empty })

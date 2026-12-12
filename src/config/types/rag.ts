@@ -152,6 +152,7 @@ export interface RecallConfig {
     selection?: {
         /** 缺省为 true；关闭后透传类脑结果，不追加最终筛选。 */
         enabled?: boolean;
+        /** 最终事件数量，Agentic 同样遵守；0 表示不限制。 */
         eventLimit?: number;
         entityLimit?: number;
         maxTokens?: number;

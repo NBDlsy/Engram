@@ -425,6 +425,8 @@ class Injector {
                                         decisionReceipt.status = 'applied';
                                         decisionReceipt.events = agenticResult.nodes.length;
                                         decisionReceipt.detail = `本轮决策已应用，注入 ${agenticResult.nodes.length} 条事件。`;
+                                        const limited = agenticResult.selectionStats?.filteredCounts['超过最终事件数量'] || 0;
+                                        if (limited) {decisionReceipt.detail += `按最终事件上限过滤 ${limited} 条。`;}
                                     }
                                     Logger.info(LogModule.RAG_INJECT, 'Agentic 召回决策已应用', {
                                         events: agenticResult.nodes.length,

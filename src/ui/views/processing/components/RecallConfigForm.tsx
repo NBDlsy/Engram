@@ -278,11 +278,11 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                     <Switch id="engram-final-recall-budget-toggle" checked={config.selection?.enabled !== false}
                         onChange={enabled => updateConfig({ selection: { ...config.selection, enabled } })} />
                 </div>
-                <p className="text-xs text-muted-foreground">控制额外召回的详情。常驻、锁定记录及有效 Agentic 事件优先保留；数量和 Token 填 0 表示不限制。</p>
+                <p className="text-xs text-muted-foreground">控制额外召回的详情。Agentic 同样遵守最终事件上限，按模型评分保留；有效 Agentic 事件继续绕过类脑、相关性和 Token 淘汰。数量和 Token 填 0 表示不限制。</p>
                 <p className="text-xs text-muted-foreground">关闭后保留上游检索与类脑结果，跳过本阶段的数量、Token、相关性阈值及重复内容筛选。</p>
                 {config.selection?.enabled !== false && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <NumberField label="最终事件上限" description="关键词与向量合并后的额外事件数量" min={0} max={100}
+                    <NumberField label="最终事件上限" description="额外事件数量；Agentic 也按此上限截断" min={0} max={100}
                         value={config.selection?.eventLimit ?? 12}
                         onChange={eventLimit => updateConfig({ selection: { ...config.selection, eventLimit } })} />
                     <NumberField label="最终实体上限" description="额外展示详细设定的实体数量" min={0} max={100}

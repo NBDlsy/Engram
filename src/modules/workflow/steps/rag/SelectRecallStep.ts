@@ -44,7 +44,7 @@ function relevance(event: ScoredEvent): number {
         ? Math.max(event.embeddingScore ?? 0, event.keywordScore ?? 0) : event.hybridScore ?? 0;
 }
 
-/** 仅限制额外召回的详情；蓝灯、锁定记录和有效 Agentic 事件保持原有选择。 */
+/** Agentic 遵守最终事件数量；有效事件仍绕过类脑、相关性及 Token 淘汰。 */
 export class SelectRecallStep implements IStep {
     name = 'SelectRecallStep';
 
@@ -98,6 +98,10 @@ export class SelectRecallStep implements IStep {
                 label: event.node?.structured_kv?.event || event.id, score, reason: '' };
             if (eventIds.has(event.id)) {reject({ ...item, reason: '重复事件 ID' }); continue;}
             eventIds.add(event.id);
+            if (agentic && eventLimit > 0 && selectedEvents.length >= eventLimit) {
+                reject({ ...item, reason: '超过最终事件数量' });
+                continue;
+            }
             if (agentic || event.node?.is_locked || event.node?.is_archived === false) {
                 selectedEvents.push(event); tokens += eventCosts.get(event.id) || 0; protectedCount += 1;
                 continue;
