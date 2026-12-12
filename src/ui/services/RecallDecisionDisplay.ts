@@ -11,7 +11,7 @@ import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECE
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
-    /** 模型原始决策，保留供核对。 */
+    /** 模型原始决策兼容数据，不用于聊天面板展示。 */
     decision: string;
     /** 实际应用事件的展示快照；旧回执缺省时只能展示原始模型决策。 */
     appliedDecision?: string;
@@ -431,7 +431,7 @@ export class RecallDecisionDisplay {
             template.innerHTML = html;
             const content = document.createElement('div');
             content.className = 'engram-native-recall-content';
-            // 保留折叠和文本排版；模型决策中的标签不能作为脚本或事件执行。
+            // 保留折叠和文本排版；召回结果中的标签不能作为脚本或事件执行。
             const allowed = new Set(['DETAILS', 'SUMMARY', 'DIV', 'SPAN', 'P', 'PRE', 'CODE', 'BR',
                 'STRONG', 'EM', 'B', 'I', 'SMALL', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'HR',
                 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'H1', 'H2', 'H3', 'H4']);
@@ -467,9 +467,22 @@ export class RecallDecisionDisplay {
             template.content.childNodes.forEach(node => copy(node, content));
             return content;
         } catch (error) {
-            Logger.warn('RecallDecisionDisplay', '酒馆显示正则处理失败，保留决策原文', error);
+            Logger.warn('RecallDecisionDisplay', '酒馆显示正则处理失败，使用默认召回结果排版', error);
             return;
         }
+    }
+
+    /** 沿用现有显示正则和折叠排版，展示最终召回列表。 */
+    private decisionContent(decision: string, index: number, depth: number): HTMLElement {
+        const native = this.nativeContent(decision, index, depth);
+        if (native?.querySelector('details')) {return native;}
+        const fold = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = '回忆录';
+        const pre = document.createElement('pre');
+        pre.textContent = decision;
+        fold.append(summary, native || pre);
+        return fold;
     }
 
     render(): void {
@@ -533,11 +546,6 @@ export class RecallDecisionDisplay {
             const textElement = root.querySelector('.mes_text');
             if (!textElement) {continue;}
 
-            const hasApplied = record.appliedDecision !== undefined;
-            const decision = recallDecisionText(record.appliedDecision ?? record.decision);
-            const native = this.nativeContent(decision, index, context.chat.length - index - 1);
-            // 已有正则提供折叠框时直接使用，避免再嵌套一层折叠。
-            const nativeFold = Boolean(native?.querySelector('details'));
             const receipt = document.createElement('div');
             receipt.className = 'engram-recall-decision';
             receipt.dataset.receiptId = String(record.id);
@@ -552,38 +560,17 @@ export class RecallDecisionDisplay {
             heading.textContent = `Agentic 召回 · ${status}${count}`;
             // 具体失败或未采用原因保留为提示，不再重复占用一行正文。
             heading.title = record.detail;
-            const pre = document.createElement('pre');
-            // 用 textContent 展示标签和 JSON，防止模型输出被浏览器当作 HTML 执行。
-            pre.textContent = decision;
             receipt.append(heading);
-            if (!hasApplied && record.status !== 'not_applied') {
+            if (record.appliedDecision !== undefined) {
+                const displayed = this.decisionContent(recallDecisionText(record.appliedDecision), index, context.chat.length - index - 1);
+                displayed.dataset.testid = 'agentic-recall-result';
+                receipt.append(displayed);
+            } else if (record.status !== 'not_applied') {
                 const notice = document.createElement('div');
                 notice.className = 'engram-recall-source';
                 notice.dataset.testid = 'agentic-recall-legacy';
-                notice.textContent = '旧回执仅保存了模型原始决策，未保存实际应用列表。';
+                notice.textContent = '旧回执未保存最终召回列表，请重新发送消息查看。';
                 receipt.append(notice);
-            }
-            let displayed: HTMLElement;
-            if (nativeFold) {
-                displayed = native!;
-            } else {
-                const fold = document.createElement('details');
-                const summary = document.createElement('summary');
-                summary.textContent = '回忆录';
-                fold.append(summary, native || pre);
-                displayed = fold;
-            }
-            displayed.dataset.testid = hasApplied ? 'agentic-recall-result' : 'agentic-recall-model';
-            receipt.append(displayed);
-            if (hasApplied && record.decision.trim() !== record.appliedDecision!.trim()) {
-                const original = document.createElement('details');
-                original.dataset.testid = 'agentic-recall-original';
-                const summary = document.createElement('summary');
-                summary.textContent = record.status === 'fallback' ? '模型原始决策（未采用）' : '模型原始决策（筛选前）';
-                const raw = document.createElement('pre');
-                raw.textContent = recallDecisionText(record.decision);
-                original.append(summary, raw);
-                receipt.append(original);
             }
             record.displayFormatter = helper?.formatAsDisplayedMessage;
             record.regexFormatter = helper?.formatAsTavernRegexedString;
@@ -595,6 +582,14 @@ export class RecallDecisionDisplay {
 }
 
 function recallDecisionText(decision: string): string {
+    const tagged = decision.trim().match(/^<recall_decision\b[^>]*>([\s\S]*?)<\/recall_decision>$/i);
+    try {
+        // 只规范可解析 JSON 的显示形式，存储的回执文本保持不变。
+        const compact = JSON.stringify(JSON.parse(tagged ? tagged[1] : decision));
+        return `<recall_decision>\n${compact}\n</recall_decision>`;
+    } catch {
+        // 无法解析时保留已保存的结果文本。
+    }
     return /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>`;
 }
 
