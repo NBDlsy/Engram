@@ -324,6 +324,8 @@ try {
         { name: '中等窗口宿主样式下功能指南换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, width: 1024 },
         { name: '窄屏宿主样式下功能指南正文与列表换行', query: '?guide=1&host-doc-styles=1', featureGuide: true, mobile: true },
         { name: '聊天召回决策展示、空决策及旧请求隔离', query: '?decision-display=1', decisionDisplay: true },
+        { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
+        { name: '窄屏回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, mobile: true },
         { name: 'Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true },
         { name: '窄屏 Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true, mobile: true },
         { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
@@ -615,8 +617,8 @@ try {
                         const tx = db.transaction(${scenario.brainState ? "['events', 'entities']" : "'events'"}, 'readwrite');
                         tx.objectStore('events').put({ id: 'receipt-event', summary: '钟楼里的旧约定', timestamp: 1,
                             level: 0, is_archived: true, is_embedded: false, significance_score: 0.5
-                            ${scenario.firstSend ? ", structured_kv: { event: '初次约定', role: ['Alice'], location: ['钟楼'] }" : ''} });
-                        ${scenario.firstSend ? `for (let index = 0; index < 5; index++) {
+                            ${scenario.firstSend || scenario.receiptCounts ? ", structured_kv: { event: '初次约定', role: ['Alice'], location: ['钟楼'] }" : ''} });
+                        ${scenario.firstSend || scenario.receiptCounts ? `for (let index = 0; index < 5; index++) {
                             tx.objectStore('events').put({ id: 'first-extra-' + index, summary: '钟楼里的旧约定 ' + index,
                                 timestamp: index + 2, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5,
                                 structured_kv: { event: '约定 ' + index, role: ['Alice'], location: ['钟楼'] } });
@@ -653,6 +655,48 @@ try {
                     await fireDecisionEvent('user_message_rendered', [0]);
                     await fireDecisionEvent('GENERATION_AFTER_COMMANDS', ['normal', { automatic_trigger: false }, false]);
                 };
+                if (scenario.receiptCounts) {
+                    const readList = testid => evaluate(`JSON.parse(document.querySelector('[data-testid="${testid}"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                    for (const { modelCount, appliedCount } of [{ modelCount: 0, appliedCount: 4 }, { modelCount: 7, appliedCount: 2 }, { modelCount: 2, appliedCount: 5 }]) {
+                        await evaluate(`window.SillyTavern.getContext().chat = []`);
+                        await fireDecisionEvent('message_deleted', [0]);
+                        await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.selection = { enabled: true, eventLimit: ${appliedCount}, maxTokens: 0 }`);
+                        const raw = '<recall_decision>' + JSON.stringify({ recalls: Array.from({ length: modelCount }, (_, index) => ({
+                            id: 'missing-model-' + index, score: 0.9, reason: '未采用的模型候选'
+                        })) }) + '</recall_decision>';
+                        await makeQuestion('Alice 在钟楼里的旧约定', raw);
+                        await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'fallback'`);
+                        assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 未采用，已兜底 · ' + appliedCount + ' 条事件');
+                        const actual = await readList('agentic-recall-result');
+                        assert.equal(actual.length, appliedCount, '主列表必须与标题数量一致');
+                        assert.ok(actual.every(item => item.id === 'receipt-event' || item.id.startsWith('first-extra-')), '只展示实际入选 ID');
+                        assert.equal((await readList('agentic-recall-original')).length, modelCount);
+                        assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-original"] summary').textContent`), '模型原始决策（未采用）');
+                        assert.equal(await evaluate(`JSON.parse(window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls.length`), appliedCount);
+                        await fireDecisionEvent('user_message_rendered', [0]);
+                        assert.equal((await readList('agentic-recall-result')).length, appliedCount);
+                    }
+                    await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 5`);
+                    await evaluate(`(() => { const context = window.SillyTavern.getContext();
+                        sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
+                            JSON.stringify({ chatId: context.chatId, chat: window.__savedReceiptChat, enabled: true,
+                                width: context.extensionSettings.engram.apiSettings.recallConfig.recallReceiptWidth }));
+                        window.__beforeReceiptCountReload = true; })()`);
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeReceiptCountReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
+                    assert.equal((await readList('agentic-recall-result')).length, 5);
+                    assert.equal((await readList('agentic-recall-original')).length, 2);
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '恢复实际列表不调用模型');
+                    await evaluate(`delete window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision`);
+                    await fireDecisionEvent('settings_updated');
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-legacy"]')`);
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-result"]').length`), 0, '旧回执不能冒充实际列表');
+                    assert.equal((await readList('agentic-recall-model')).length, 2);
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 if (scenario.agenticLimit) {
                     await evaluate(`(() => { const config = window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig;
                         config.selection = { enabled: true, eventLimit: 20, maxTokens: 1, minScore: 1 };
@@ -668,7 +712,8 @@ try {
                         assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 20 条事件');
                         assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('过滤 ${count - 20} 条')`));
                         assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.events`), 20);
-                        assert.equal(await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls.length`), count, '保留完整模型原始决策用于核对');
+                        assert.equal(await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls.length`), 20, '主列表展示实际应用事件');
+                        assert.equal(await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-original"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls.length`), count, '模型原始决策单独保留');
                     }
                     assert.equal(await evaluate('window.__decisionCalls'), 2, '超限由本地截断，不追加模型调用');
                     assert.deepEqual(await evaluate('window.__errors'), []);

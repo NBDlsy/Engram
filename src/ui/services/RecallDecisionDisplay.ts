@@ -11,7 +11,10 @@ import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECE
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
+    /** 模型原始决策，保留供核对。 */
     decision: string;
+    /** 实际应用事件的展示快照；旧回执缺省时只能展示原始模型决策。 */
+    appliedDecision?: string;
     status: 'applied' | 'fallback' | 'not_applied';
     events: number;
     detail: string;
@@ -339,7 +342,8 @@ export class RecallDecisionDisplay {
                 if (!local) {continue;}
                 // 仅迁移当前聊天中通过消息与前文校验的旧浏览器回执。
                 saved = { id: key, chatId, messageIndex: index, signature: local.signature, text: local.text,
-                    timestamp: local.timestamp, decision: local.decision, status: local.status, events: local.events, detail: local.detail };
+                    timestamp: local.timestamp, decision: local.decision, appliedDecision: local.appliedDecision,
+                    status: local.status, events: local.events, detail: local.detail };
                 this.setMessageReceipt(message, chatId, saved);
             }
             this.lastTimestamp = Math.max(this.lastTimestamp, saved.timestamp);
@@ -350,7 +354,8 @@ export class RecallDecisionDisplay {
         for (const saved of valid.slice(0, MAX_RECEIPTS).reverse()) {
             const local = this.records.get(saved.id);
             if (!local || local.timestamp !== saved.timestamp || local.decision !== saved.decision
-                || local.status !== saved.status || local.events !== saved.events || local.detail !== saved.detail) {
+                || local.appliedDecision !== saved.appliedDecision || local.status !== saved.status
+                || local.events !== saved.events || local.detail !== saved.detail) {
                 this.records.delete(saved.id);
                 this.records.set(saved.id, { ...saved, key: saved.id, id: ++this.nextId });
                 void this.storage.save(saved, true);
@@ -528,8 +533,8 @@ export class RecallDecisionDisplay {
             const textElement = root.querySelector('.mes_text');
             if (!textElement) {continue;}
 
-            const decision = /<recall_decision\b/i.test(record.decision)
-                ? record.decision : `<recall_decision>\n${record.decision}\n</recall_decision>`;
+            const hasApplied = record.appliedDecision !== undefined;
+            const decision = recallDecisionText(record.appliedDecision ?? record.decision);
             const native = this.nativeContent(decision, index, context.chat.length - index - 1);
             // 已有正则提供折叠框时直接使用，避免再嵌套一层折叠。
             const nativeFold = Boolean(native?.querySelector('details'));
@@ -551,14 +556,34 @@ export class RecallDecisionDisplay {
             // 用 textContent 展示标签和 JSON，防止模型输出被浏览器当作 HTML 执行。
             pre.textContent = decision;
             receipt.append(heading);
+            if (!hasApplied && record.status !== 'not_applied') {
+                const notice = document.createElement('div');
+                notice.className = 'engram-recall-source';
+                notice.dataset.testid = 'agentic-recall-legacy';
+                notice.textContent = '旧回执仅保存了模型原始决策，未保存实际应用列表。';
+                receipt.append(notice);
+            }
+            let displayed: HTMLElement;
             if (nativeFold) {
-                receipt.append(native!);
+                displayed = native!;
             } else {
                 const fold = document.createElement('details');
                 const summary = document.createElement('summary');
                 summary.textContent = '回忆录';
                 fold.append(summary, native || pre);
-                receipt.append(fold);
+                displayed = fold;
+            }
+            displayed.dataset.testid = hasApplied ? 'agentic-recall-result' : 'agentic-recall-model';
+            receipt.append(displayed);
+            if (hasApplied && record.decision.trim() !== record.appliedDecision!.trim()) {
+                const original = document.createElement('details');
+                original.dataset.testid = 'agentic-recall-original';
+                const summary = document.createElement('summary');
+                summary.textContent = record.status === 'fallback' ? '模型原始决策（未采用）' : '模型原始决策（筛选前）';
+                const raw = document.createElement('pre');
+                raw.textContent = recallDecisionText(record.decision);
+                original.append(summary, raw);
+                receipt.append(original);
             }
             record.displayFormatter = helper?.formatAsDisplayedMessage;
             record.regexFormatter = helper?.formatAsTavernRegexedString;
@@ -567,6 +592,10 @@ export class RecallDecisionDisplay {
             textElement.after(receipt);
         }
     }
+}
+
+function recallDecisionText(decision: string): string {
+    return /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>`;
 }
 
 function receiptKey(chatId: string, index: number, signature: string): string {
@@ -581,6 +610,7 @@ function isStoredReceipt(value: unknown): value is StoredRecallDecisionReceipt {
         && Number.isInteger(entry.messageIndex) && entry.messageIndex >= 0
         && entry.id === receiptKey(entry.chatId, entry.messageIndex, entry.signature)
         && typeof entry.text === 'string' && typeof entry.decision === 'string' && typeof entry.detail === 'string'
+        && (entry.appliedDecision === undefined || typeof entry.appliedDecision === 'string')
         && ['applied', 'fallback', 'not_applied'].includes(entry.status)
         && Number.isInteger(entry.events) && entry.events >= 0 && Number.isFinite(entry.timestamp);
 }

@@ -33,6 +33,19 @@ interface GenerationAfterCommandsParams {
     _engram_internal?: boolean; // 内部请求标记
 }
 
+/** 展示数量与列表均取自实际注入的节点，模型原始决策另行保留。 */
+function appliedRecallReceipt(result: RetrievalResult): Pick<RecallDecisionReceipt, 'events' | 'appliedDecision'> {
+    const candidates = new Map((result.candidates || []).map(candidate => [candidate.id, candidate]));
+    const recalls = result.nodes.map(node => {
+        const candidate = candidates.get(node.id);
+        const score = candidate?.embeddingScore ?? candidate?.keywordScore ?? candidate?.hybridScore;
+        return { id: node.id,
+            ...(typeof score === 'number' && Number.isFinite(score) ? { score } : {}),
+            reason: typeof candidate?.reason === 'string' ? candidate.reason : '' };
+    });
+    return { events: recalls.length, appliedDecision: JSON.stringify({ recalls }) };
+}
+
 class Injector {
     private isInitialized = false;
     private isProcessing = false; // 防止重入
@@ -423,7 +436,7 @@ class Injector {
                                     ragHandled = true;
                                     if (decisionReceipt) {
                                         decisionReceipt.status = 'applied';
-                                        decisionReceipt.events = agenticResult.nodes.length;
+                                        Object.assign(decisionReceipt, appliedRecallReceipt(agenticResult));
                                         decisionReceipt.detail = `本轮决策已应用，注入 ${agenticResult.nodes.length} 条事件。`;
                                         const limited = agenticResult.selectionStats?.filteredCounts['超过最终事件数量'] || 0;
                                         if (limited) {decisionReceipt.detail += `按最终事件上限过滤 ${limited} 条。`;}
@@ -453,7 +466,7 @@ class Injector {
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
                             if (decisionReceipt) {
                                 decisionReceipt.status = 'fallback';
-                                decisionReceipt.events = recallResult.nodes.length;
+                                Object.assign(decisionReceipt, appliedRecallReceipt(recallResult));
                                 decisionReceipt.detail = keywordFallback
                                     ? `Agentic 未召回事件，已执行关键词兜底，${recallResult.nodes.length
                                         ? `注入 ${recallResult.nodes.length} 条事件。` : '未命中相关事件。'}`

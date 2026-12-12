@@ -82,6 +82,8 @@ it.each([21, 23])('实际发送中模型返回 %s 条，回执、宏注入和结
     expect(recallDecisionDisplay.record).toHaveBeenCalledWith(chatId, tavern.chat[0], expect.objectContaining({
         decision, status: 'applied', events: 20, detail: expect.stringContaining(`过滤 ${count - 20} 条`)
     }));
+    const saved = vi.mocked(recallDecisionDisplay.record).mock.calls[0][2];
+    expect(JSON.parse(saved.appliedDecision!).recalls.map((item: any) => item.id)).toEqual(extra.slice(0, 20).map(event => event.id));
     expect(llmAdapter.generate).toHaveBeenCalledTimes(1);
 });
 

@@ -69,6 +69,12 @@
     white-space: normal !important;
 }
 
+#chat .engram-recall-source {
+    margin: 4px 0;
+    font-size: 11px;
+    opacity: 0.75;
+}
+
 #chat .engram-native-recall-content {
     min-width: 0;
     max-width: 100%;

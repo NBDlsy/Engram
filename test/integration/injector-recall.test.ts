@@ -375,6 +375,29 @@ it.each([true, false])('按实际应用结果显示 Agentic 回执（accepted=%s
     expect(context.chat[0].mes).toBe('Alice');
 });
 
+it.each([{ modelCount: 0, appliedCount: 4 }, { modelCount: 7, appliedCount: 2 }, { modelCount: 2, appliedCount: 5 }])(
+    '兜底回执保存实际列表，避免模型 %j 条与实际条数混用', async ({ modelCount, appliedCount }) => {
+        const recalls = Array.from({ length: modelCount }, (_, index) => ({ id: `invalid-model-${index}`, score: 0.9, reason: '模型候选' }));
+        enableAgentic(recalls);
+        const decision = JSON.stringify({ recalls });
+        vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+            rawOutput: '', recallDecision: decision, agenticRecalls: recalls, processingTime: 10 });
+        vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: [], entries: [], agenticDecisionAccepted: false });
+        const nodes = Array.from({ length: appliedCount }, (_, index) => ({ id: `actual-${index}`, summary: `实际事件 ${index}` }));
+        vi.mocked(retriever.search).mockResolvedValue({ nodes: nodes as any, entries: [],
+            candidates: nodes.map(node => ({ ...node, keywordScore: 0.8, reason: '本轮关键词匹配' })) });
+        const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+        await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+        const saved = display.mock.calls[0][2];
+        expect(saved).toMatchObject({ decision, status: 'fallback', events: appliedCount });
+        const actual = JSON.parse(saved.appliedDecision!);
+        expect(actual.recalls.map((item: any) => item.id)).toEqual(nodes.map(node => node.id));
+        expect(actual.recalls).toHaveLength(saved.events);
+        expect(actual.recalls.every((item: any) => item.score === 0.8 && item.reason === '本轮关键词匹配')).toBe(true);
+        expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
+    }
+);
+
 it('空决策显示关键词兜底回执和实际事件数', async () => {
     enableAgentic([]);
     vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,

@@ -50,6 +50,42 @@ afterEach(async () => {
 });
 
 describe('聊天召回回执持久化', () => {
+    it('实际列表与模型原始决策分别保存，另一设备仅凭服务器聊天也能恢复', async () => {
+        const raw = '{"recalls":[]}';
+        const applied = JSON.stringify({ recalls: Array.from({ length: 4 }, (_, index) => ({ id: `actual-${index}`, score: 0.8, reason: '关键词兜底' })) });
+        const display = new RecallDecisionDisplay(store());
+        display.record(context.chatId, context.chat[0], { decision: raw, appliedDecision: applied, status: 'fallback', events: 4, detail: '实际应用4条' });
+        await settle();
+        const serverSnapshot = structuredClone(serverChat);
+        expect(serverSnapshot[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt).toMatchObject({ decision: raw, appliedDecision: applied, events: 4 });
+        await db.table('receipt').clear(); context.chat = serverSnapshot;
+        const restored = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(restored)[0]).toMatchObject({ decision: raw, appliedDecision: applied, events: 4 });
+        expect(JSON.parse(memory(restored)[0].appliedDecision).recalls).toHaveLength(4);
+    });
+
+    it('旧本地副本迁入服务器时保留已保存的实际列表', async () => {
+        const applied = '{"recalls":[{"id":"actual"}]}';
+        const seed = new RecallDecisionDisplay(store());
+        seed.record(context.chatId, context.chat[0], { ...receipt(), status: 'fallback', events: 1, appliedDecision: applied });
+        await settle(); delete context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY];
+        new RecallDecisionDisplay(store());
+        await settle();
+        expect(serverChat[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt.appliedDecision).toBe(applied);
+    });
+
+    it('原始决策和数量相同但服务器实际列表改变时，也更新本地回执', async () => {
+        const display = new RecallDecisionDisplay(store());
+        display.record(context.chatId, context.chat[0], { ...receipt(), status: 'fallback', events: 1,
+            appliedDecision: '{"recalls":[{"id":"old"}]}' });
+        await settle();
+        const applied = '{"recalls":[{"id":"new"}]}';
+        context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY].receipt.appliedDecision = applied;
+        display.render(); await settle();
+        expect(memory(display)[0].appliedDecision).toBe(applied);
+        expect((await db.table('receipt').toArray())[0].value.appliedDecision).toBe(applied);
+    });
     it('刷新后恢复完整回执，新消息对象仍绑定同一记录，正文与其他 extra 字段保持不变', async () => {
         const display = new RecallDecisionDisplay(store());
         context.chat[0].extra = { image: 'existing.png', otherPlugin: { value: 42 } };
