@@ -622,6 +622,7 @@ try {
                 assert.deepEqual(await evaluate('window.__errors'), []);
             }
             if (scenario.decisionDisplay) {
+                const receiptSummary = '钟楼里的旧约定 <img src=x onerror="window.__receiptSummaryExecuted=true">摘要正文';
                 await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'Engram_' + window.SillyTavern.getContext().chatId))`);
                 await evaluate(`new Promise((resolve, reject) => {
                     const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
@@ -629,7 +630,7 @@ try {
                     request.onsuccess = () => {
                         const db = request.result;
                         const tx = db.transaction(${scenario.brainState ? "['events', 'entities']" : "'events'"}, 'readwrite');
-                        tx.objectStore('events').put({ id: 'receipt-event', summary: '钟楼里的旧约定', timestamp: 1,
+                        tx.objectStore('events').put({ id: 'receipt-event', summary: ${JSON.stringify(receiptSummary)}, timestamp: 1,
                             level: 0, is_archived: true, is_embedded: false, significance_score: 0.5
                             ${scenario.firstSend || scenario.receiptCounts || scenario.keywordReceipt ? ", structured_kv: { event: '初次约定', role: ['Alice'], location: ['钟楼'] }" : ''} });
                         ${scenario.firstSend || scenario.receiptCounts ? `for (let index = 0; index < 5; index++) {
@@ -673,16 +674,56 @@ try {
                     assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-original"], [data-testid="agentic-recall-model"]').length`), 0, '聊天面板不显示模型原始决策');
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('模型原始决策')`), false, '不再显示原始决策标题');
                 };
+                const assertAppliedPayload = async () => {
+                    const actual = await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                    const nodes = await evaluate(`new Promise((resolve, reject) => {
+                        const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => { const db = request.result;
+                            const read = db.transaction('events').objectStore('events').getAll();
+                            read.onsuccess = () => {db.close(); resolve(read.result);};
+                            read.onerror = () => {db.close(); reject(read.error);};
+                        };
+                    })`);
+                    const latestRecall = `new Promise((resolve, reject) => {
+                        const request = indexedDB.open('EngramLogs');
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => { const db = request.result;
+                            const read = db.transaction('recall').objectStore('recall').getAll();
+                            read.onsuccess = () => {db.close(); resolve(read.result.at(-1)?.value);};
+                            read.onerror = () => {db.close(); reject(read.error);};
+                        };
+                    })`;
+                    await waitFor(`(${latestRecall}).then(log => log?.query === window.SillyTavern.getContext().chat[0].mes
+                        && log.results.length === ${actual.length}
+                        && log.results.every(result => ${JSON.stringify(actual.map(item => item.id))}.includes(result.eventId)))`);
+                    const log = await evaluate(latestRecall);
+                    for (const item of actual) {
+                        const node = nodes.find(node => node.id === item.id);
+                        const scored = log.results.find(result => result.eventId === item.id);
+                        assert.equal(item.summary, node.summary, '回执正文必须来自实际事件摘要');
+                        const fallback = [scored.embeddingScore, scored.keywordScore].filter(Number.isFinite);
+                        assert.equal(item.score, Number.isFinite(scored.hybridScore) ? scored.hybridScore : Math.max(...fallback), '回执评分必须与实际召回日志的最终分数一致');
+                        assert.notEqual(item.summary, item.reason, '匹配理由不能代替事件正文');
+                    }
+                    assert.deepEqual(await evaluate(`JSON.parse(window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`), actual, '聊天回执保存相同的摘要和最终分数');
+                    assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0, '摘要中的标签不能变成可执行内容');
+                    assert.equal(await evaluate('Boolean(window.__receiptSummaryExecuted)'), false, '摘要中的事件处理器不能执行');
+                    return actual;
+                };
                 if (scenario.keywordReceipt) {
                     const readList = () => evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
                     await makeQuestion('Alice 在钟楼里的旧约定', '');
                     await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), '记忆召回 · 已应用 · 1 条事件');
                     assert.deepEqual((await readList()).map(item => item.id), ['receipt-event'], '关键词回执只显示实际命中事件');
+                    const applied = await assertAppliedPayload();
+                    assert.equal(applied[0].summary, receiptSummary, '关键词回执包含完整摘要正文');
                     assert.ok(await evaluate(`window.__registeredMacros.get('engramSummaries')().includes('钟楼里的旧约定')`), '面板列表对应实际注入的记忆');
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`), '', '关键词回执不伪造模型原文');
                     await assertFinalOnly();
                     await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 1`);
+                    assert.deepEqual(await evaluate(`JSON.parse(window.__savedReceiptChat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`), applied, '服务器保存关键词摘要及最终分数');
                     await evaluate(`(() => { const context = window.SillyTavern.getContext();
                         sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
                             JSON.stringify({ chatId: context.chatId, chat: window.__savedReceiptChat, enabled: true }));
@@ -691,6 +732,7 @@ try {
                     await waitFor(`document.readyState === 'complete' && window.__beforeKeywordReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
                     await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
                     assert.deepEqual((await readList()).map(item => item.id), ['receipt-event'], '刷新从服务器消息恢复关键词实际列表');
+                    assert.deepEqual(await assertAppliedPayload(), applied, '刷新恢复完整关键词正文和最终分数');
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), '记忆召回 · 已应用 · 1 条事件');
                     assert.equal(await evaluate('window.__decisionCalls'), 0, '纯关键词召回及恢复均不调用模型');
                     await fireDecisionEvent('message_deleted', [0]);
@@ -749,6 +791,7 @@ try {
                         const actual = await readList('agentic-recall-result');
                         assert.equal(actual.length, appliedCount, '主列表必须与标题数量一致');
                         assert.ok(actual.every(item => item.id === 'receipt-event' || item.id.startsWith('first-extra-')), '只展示实际入选 ID');
+                        await assertAppliedPayload();
                         await assertFinalOnly();
                         assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('missing-model-')`), false, '未采用的候选不出现在聊天面板');
                         const layout = await evaluate(`(() => {
@@ -767,6 +810,8 @@ try {
                         await assertFinalOnly();
                     }
                     await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 5`);
+                    const savedPayload = await readList('agentic-recall-result');
+                    assert.deepEqual(await evaluate(`JSON.parse(window.__savedReceiptChat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`), savedPayload, '关键词兜底实际摘要和最终分数随服务器聊天保存');
                     await evaluate(`(() => { const context = window.SillyTavern.getContext();
                         sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
                             JSON.stringify({ chatId: context.chatId, chat: window.__savedReceiptChat, enabled: true,
@@ -776,6 +821,7 @@ try {
                     await waitFor(`document.readyState === 'complete' && window.__beforeReceiptCountReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
                     await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
                     assert.equal((await readList('agentic-recall-result')).length, 5);
+                    assert.deepEqual(await assertAppliedPayload(), savedPayload, '兜底刷新恢复相同的实际摘要和最终分数');
                     await assertFinalOnly();
                     assert.equal(await evaluate('window.__decisionCalls'), 0, '恢复实际列表不调用模型');
                     await evaluate(`delete window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision`);
@@ -952,6 +998,8 @@ try {
                 await makeQuestion('请回忆钟楼里的约定', raw);
                 await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
                 await assertFinalOnly();
+                const applied = await assertAppliedPayload();
+                assert.equal(applied[0].summary, receiptSummary, 'Agentic 回执展示事件摘要，理由仍独立保留');
                 assert.equal(await evaluate('window.__decisionCalls'), 1, '展示决策不应增加模型调用');
                 if (scenario.freshBuiltin) {
                     const userPrompt = await evaluate(`window.__decisionRequests[0].find(prompt => prompt.role === 'user').content`);

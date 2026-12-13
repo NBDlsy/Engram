@@ -14,6 +14,7 @@ import { embeddingService } from '@/modules/rag/embedding/EmbeddingService';
 import { brainRecallCache } from '@/modules/rag/retrieval/BrainRecallCache';
 import { rerankService } from '@/modules/rag/retrieval/Reranker';
 import { retriever } from '@/modules/rag/retrieval/Retriever';
+import { KeywordScorer } from '@/modules/rag/retrieval/KeywordScorer';
 import type { JobContext } from '@/modules/workflow/core/JobContext';
 import { KeywordRetrieveStep } from '@/modules/workflow/steps/rag/KeywordRetrieveStep';
 import { RerankMergeStep } from '@/modules/workflow/steps/rag/RerankMergeStep';
@@ -691,6 +692,36 @@ it('模型增强词不能压过用户原文明确提及的人物', async () => {
 });
 
 describe('第二阶段相关性与关联筛选', () => {
+    it('不同正文只有相同人物命中时如实同分，具体剧情与地点命中后提高对应事件评分', () => {
+        const summaries = [
+            '念念在钟楼归还怀表。', '念念在码头收到一封信。', '念念在花园修剪玫瑰。', '念念在书房整理旧账本。',
+            '念念在集市买了一匹布。', '念念在茶馆听到一段传闻。', '念念在医馆探望病人。', '念念在客栈订了一间房。',
+        ];
+        const events = Array.from({ length: 1038 }, (_, index) => {
+            const event = eventNode('same-score-' + index);
+            event.structured_kv.role = index < 388 ? ['方修', '念念'] : ['旁人'];
+            event.summary = summaries[index] || '独立归档记忆-' + index;
+            return event;
+        });
+        events[0].structured_kv.event = '钟楼归还怀表';
+        events[0].structured_kv.location = ['钟楼'];
+        const scorer = new KeywordScorer('念念', '方修、念念');
+        events.forEach(event => scorer.observe(event));
+        const scored = events.slice(0, 8).map(event => scorer.score(event)!);
+        expect(new Set(scored.map(event => event.summary)).size).toBe(8);
+        expect(scored.map(event => event.keywordScore)).toEqual(Array(8).fill(0.5641935104317498));
+        expect(scored.map(event => event.reason)).toEqual(Array(8).fill('本轮：人物 念念；最近背景：人物 方修、念念'));
+
+        const focused = new KeywordScorer('念念在钟楼归还怀表', '方修、念念');
+        events.forEach(event => focused.observe(event));
+        const relevant = focused.score(events[0])!;
+        const personOnly = focused.score(events[1])!;
+        expect(relevant.keywordScore).toBeGreaterThan(scored[0].keywordScore!);
+        expect(relevant.keywordScore).toBeGreaterThan(personOnly.keywordScore!);
+        expect(relevant.keywordEvidence?.current).toMatchObject({ titleExact: true, locations: ['钟楼'] });
+        expect(personOnly.keywordEvidence?.current).toMatchObject({ titleExact: false, locations: [] });
+    });
+
     it('同一人物的多个事件，优先召回本轮明确的钟楼约定，而非最新无关经历', async () => {
         config.keywordTopK = { events: 1, entities: 3 };
         const promise = eventNode('promise', '艾莉丝', 1);

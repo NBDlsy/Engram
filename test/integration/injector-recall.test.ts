@@ -72,8 +72,41 @@ it.each([0, 2])('纯关键词召回无需模型决策也保存实际回执（事
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
         decision: '', status: 'applied', events: count,
-        appliedDecision: JSON.stringify({ recalls: nodes.map(node => ({ id: node.id, score: 0.8, reason: '本轮关键词匹配' })) }),
+        appliedDecision: JSON.stringify({ recalls: nodes.map(node => ({ id: node.id, summary: node.summary,
+            score: 0.8, reason: '本轮关键词匹配' })) }),
     }));
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('实际回执保留节点摘要与顺序，按最终混合分数展示并保留模型决策原文', async () => {
+    const nodes = [
+        { id: 'first', summary: 'Alice已兑现城门约定。<script>alert("summary")</script> & <回忆>原始摘要</回忆>' },
+        { id: 'second', summary: 'Alice与Bob在山谷见面。' },
+        { id: 'third', summary: 'Bob独自返回小镇。' },
+    ];
+    const modelRecalls = nodes.map((node, index) => ({ id: node.id, score: (index + 1) / 10, reason: '模型原始理由' }));
+    const decision = JSON.stringify({ recalls: modelRecalls }, null, 2);
+    enableAgentic(modelRecalls);
+    context.extensionSettings.engram.apiSettings.recallConfig.useAgenticRAG = false;
+    vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null, rawOutput: '',
+        recallDecision: decision, agenticRecalls: modelRecalls, processingTime: 10 });
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: nodes as any, entries: [], candidates: [
+        { id: 'third', summary: '候选摘要不能代替实际节点', embeddingScore: 0.3, keywordScore: 0.6, reason: '关键词匹配：Bob' },
+        { id: 'first', summary: '候选摘要不能代替实际节点', embeddingScore: 0.2, keywordScore: 0.8, hybridScore: 0.9, reason: '关键词匹配：城门约定' },
+        { id: 'second', summary: '候选摘要不能代替实际节点', embeddingScore: 0.95, keywordScore: 0.7, hybridScore: 0.75, reason: '关键词匹配：山谷' },
+    ] });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledTimes(1);
+    const receipt = display.mock.calls[0][2];
+    expect(receipt.decision).toBe(decision);
+    expect(receipt.events).toBe(3);
+    expect(JSON.parse(receipt.appliedDecision!).recalls).toEqual([
+        { id: 'first', summary: nodes[0].summary, score: 0.9, reason: '关键词匹配：城门约定' },
+        { id: 'second', summary: nodes[1].summary, score: 0.75, reason: '关键词匹配：山谷' },
+        { id: 'third', summary: nodes[2].summary, score: 0.6, reason: '关键词匹配：Bob' },
+    ]);
     expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
     expect(context.chat[0].mes).toBe('Alice');
 });
@@ -90,7 +123,7 @@ it.each(['disabled', 'query', 'failure'])('普通召回没有 Agentic 原文也�
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
     expect(retriever.search).toHaveBeenCalledWith('Alice', mode === 'query' ? ['旧约定'] : undefined);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
-        decision: '', status: 'applied', events: 1, appliedDecision: '{"recalls":[{"id":"event","reason":""}]}',
+        decision: '', status: 'applied', events: 1, appliedDecision: '{"recalls":[{"id":"event","summary":"memory","reason":""}]}',
     }));
     expect(context.chat[0].mes).toBe('Alice');
 });
@@ -101,7 +134,7 @@ it('Agentic 缺少原始决策时仍保存关键词兜底回执', async () => {
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
     expect(retriever.search).toHaveBeenCalledWith('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
-        decision: '', status: 'fallback', events: 1, appliedDecision: '{"recalls":[{"id":"event","reason":""}]}',
+        decision: '', status: 'fallback', events: 1, appliedDecision: '{"recalls":[{"id":"event","summary":"memory","reason":""}]}',
         detail: expect.stringContaining('关键词兜底'),
     }));
 });
@@ -115,7 +148,7 @@ it('输入框中的纯关键词召回也生成待绑定消息的回执', async (
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
     expect(retriever.search).toHaveBeenCalledWith('Alice', undefined);
     expect(pending).toHaveBeenCalledWith('injector-A', 'Alice', expect.objectContaining({
-        decision: '', status: 'applied', events: 1, appliedDecision: '{"recalls":[{"id":"event","reason":""}]}',
+        decision: '', status: 'applied', events: 1, appliedDecision: '{"recalls":[{"id":"event","summary":"memory","reason":""}]}',
     }));
     expect(display).not.toHaveBeenCalled();
     expect(textarea.value).toBe('Alice');
@@ -444,6 +477,9 @@ it.each([true, false])('按实际应用结果显示 Agentic 回执（accepted=%s
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
         decision, status: accepted ? 'applied' : 'fallback', events: 1,
     }));
+    expect(JSON.parse(display.mock.calls[0][2].appliedDecision!).recalls).toEqual([
+        { id: 'event', ...(accepted ? {} : { summary: 'memory' }), reason: '' },
+    ]);
     expect(context.chat[0].mes).toBe('Alice');
 });
 
@@ -464,6 +500,7 @@ it.each([{ modelCount: 0, appliedCount: 4 }, { modelCount: 7, appliedCount: 2 },
         expect(saved).toMatchObject({ decision, status: 'fallback', events: appliedCount });
         const actual = JSON.parse(saved.appliedDecision!);
         expect(actual.recalls.map((item: any) => item.id)).toEqual(nodes.map(node => node.id));
+        expect(actual.recalls.map((item: any) => item.summary)).toEqual(nodes.map(node => node.summary));
         expect(actual.recalls).toHaveLength(saved.events);
         expect(actual.recalls.every((item: any) => item.score === 0.8 && item.reason === '本轮关键词匹配')).toBe(true);
         expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
@@ -531,7 +568,9 @@ it('关键词兜底零事件后追加复查，最终只保存复查命中的实�
     expect(MacroService.refreshCacheWithNodes).toHaveBeenLastCalledWith(nodes, [], expect.any(Function));
     expect(display).toHaveBeenCalledTimes(1);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
-        decision, status: 'applied', events: 1, appliedDecision: decision, detail: expect.stringContaining('复查'),
+        decision, status: 'applied', events: 1,
+        appliedDecision: '{"recalls":[{"id":"retried-event","summary":"旧约定","score":0.9,"reason":"复查找回旧约定"}]}',
+        detail: expect.stringContaining('复查'),
     }));
     expect(context.chat[0].mes).toBe('Alice');
 });
@@ -609,7 +648,7 @@ it('复查更新增强词后再次关键词召回，保存第二次命中的最�
     expect(display).toHaveBeenCalledTimes(1);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
         status: 'fallback', events: 1, detail: expect.stringContaining('复查'),
-        appliedDecision: '{"recalls":[{"id":"new-keyword-event","score":0.8,"reason":"复查增强词匹配"}]}',
+        appliedDecision: '{"recalls":[{"id":"new-keyword-event","summary":"城门承诺","score":0.8,"reason":"复查增强词匹配"}]}',
     }));
 });
 

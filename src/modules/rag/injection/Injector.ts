@@ -33,13 +33,17 @@ interface GenerationAfterCommandsParams {
     _engram_internal?: boolean; // 内部请求标记
 }
 
-/** 展示数量与列表均取自实际注入的节点，模型原始决策另行保留。 */
+/** 展示实际注入的摘要和最终排序分数，模型原始决策另行保留。 */
 function appliedRecallReceipt(result: RetrievalResult): Pick<RecallDecisionReceipt, 'events' | 'appliedDecision'> {
     const candidates = new Map((result.candidates || []).map(candidate => [candidate.id, candidate]));
     const recalls = result.nodes.map(node => {
         const candidate = candidates.get(node.id);
-        const score = candidate?.embeddingScore ?? candidate?.keywordScore ?? candidate?.hybridScore;
+        const baseScores = [candidate?.embeddingScore, candidate?.keywordScore]
+            .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+        const score = typeof candidate?.hybridScore === 'number' && Number.isFinite(candidate.hybridScore)
+            ? candidate.hybridScore : baseScores.length ? Math.max(...baseScores) : undefined;
         return { id: node.id,
+            ...(typeof node.summary === 'string' ? { summary: node.summary } : {}),
             ...(typeof score === 'number' && Number.isFinite(score) ? { score } : {}),
             reason: typeof candidate?.reason === 'string' ? candidate.reason : '' };
     });
