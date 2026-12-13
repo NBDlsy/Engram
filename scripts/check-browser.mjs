@@ -340,8 +340,8 @@ try {
         { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
         { name: '窄屏回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, mobile: true },
         { name: '酒馆正则仅展示最终列表及紧凑排版', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, decisionNative: true, mobile: true },
-        { name: '八条长摘要回执单行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
-        { name: '窄屏八条长摘要回执单行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
+        { name: '八条长摘要回执两行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
+        { name: '窄屏八条长摘要回执两行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
         { name: 'Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true },
         { name: '窄屏 Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true, mobile: true },
         { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
@@ -730,8 +730,9 @@ try {
                     assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).every(item => {
                         const raw = item.getAttribute('data-recall-score');
                         const score = item.querySelector('.engram-recall-score');
-                        return !raw || (score?.textContent === Number(raw).toFixed(3) && score.title.includes(raw) && item.title.includes(raw));
-                    })`), '评分显示三位小数，精确原分保留在属性和提示中');
+                        return !raw || (item.firstElementChild === score && score?.textContent === Number(raw).toFixed(3)
+                            && score.title.includes(raw) && item.title.includes(raw));
+                    })`), '评分置于行首显示三位小数，精确原分保留在属性和提示中');
                     assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0, '摘要中的标签不能变成可执行内容');
                     assert.equal(await evaluate('Boolean(window.__receiptSummaryExecuted)'), false, '摘要中的事件处理器不能执行');
                     return actual;
@@ -751,23 +752,30 @@ try {
                     await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] summary').click()`);
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('长正文哨兵')`), false, '面板不铺开长摘要正文');
                     const assertRows = async () => {
-                        assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] .engram-recall-list').getBoundingClientRect().height <= 181`), '单行列表高度不超过180px并允许1px测量误差');
-                        assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).every(item => {
+                        assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] .engram-recall-list').getBoundingClientRect().height <= 181`), '列表高度不超过180px并允许1px测量误差');
+                        const layout = await evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).map(item => {
                             const rect = item.getBoundingClientRect();
                             const text = item.querySelector('.engram-recall-text');
                             const textStyle = getComputedStyle(text);
                             const textRect = text.getBoundingClientRect();
-                            const summary = item.querySelector('.engram-recall-summary');
-                            const reason = item.querySelector('.engram-recall-reason');
-                            return rect.height <= 36 && rect.left >= -1 && rect.right <= innerWidth + 1
-                                && textStyle.whiteSpace === 'nowrap' && textStyle.textOverflow === 'ellipsis'
-                                && textStyle.overflow === 'hidden' && textRect.left >= rect.left - 1 && textRect.right <= rect.right + 1
-                                && [summary, reason].every(span => {
-                                    const style = getComputedStyle(span);
-                                    return style.whiteSpace === 'nowrap' && span.getClientRects().length <= 1
-                                        && span.getBoundingClientRect().height <= parseFloat(style.lineHeight) + 1;
-                                });
-                        })`), '每条概述和理由保持单行省略号，窄屏不横向溢出');
+                            const score = item.querySelector('.engram-recall-score');
+                            const number = item.querySelector('.engram-recall-number');
+                            return { rowHeight: rect.height, textHeight: textRect.height,
+                                lineHeight: parseFloat(textStyle.lineHeight), clamp: textStyle.webkitLineClamp,
+                                whiteSpace: textStyle.whiteSpace, overflow: textStyle.overflow,
+                                clipped: text.scrollHeight > text.clientHeight + 1,
+                                inBounds: rect.left >= -1 && rect.right <= innerWidth + 1
+                                    && textRect.left >= rect.left - 1 && textRect.right <= rect.right + 1,
+                                scoreFirst: item.firstElementChild === score
+                                    && score.getBoundingClientRect().right <= number.getBoundingClientRect().left + 1
+                                    && score.getBoundingClientRect().right <= textRect.left + 1 };
+                        })`);
+                        assert.ok(layout.every(item => item.textHeight <= 2 * item.lineHeight + 1
+                            && item.rowHeight <= 2 * item.lineHeight + 8 && item.clamp === '2'
+                            && item.whiteSpace === 'normal' && item.overflow === 'hidden' && item.inBounds), '概述最多显示两行，窄屏不横向溢出');
+                        assert.ok(layout.some(item => item.textHeight > item.lineHeight + 1), '长内容实际展开到两行，不能以单行或关闭状态通过');
+                        assert.ok(layout.some(item => item.clipped), '超过两行的长内容保持省略');
+                        assert.ok(layout.every(item => item.scoreFirst), '评分在行首且几何位置位于序号和概述左侧');
                         assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-full"]').length`), 0);
                     };
                     await assertRows();

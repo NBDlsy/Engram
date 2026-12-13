@@ -524,7 +524,7 @@ export class RecallDecisionDisplay {
                     score.className = 'engram-recall-score';
                     score.textContent = recall.score.toFixed(3);
                     score.title = `最终分数：${recall.score}`;
-                    row.append(score);
+                    row.prepend(score);
                 }
                 list.append(row);
             }
