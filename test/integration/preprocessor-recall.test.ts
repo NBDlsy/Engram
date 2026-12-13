@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { preprocessor } from '@/modules/preprocessing';
 import { WorkflowEngine } from '@/modules/workflow/core/WorkflowEngine';
 import { notificationService } from '@/ui/services/NotificationService';
+import { injectMessage } from '@/integrations/tavern';
 
 // 本文件测试工作流结果的消费边界，不需要加载被 run mock 掉的完整步骤树。
 vi.mock('@/modules/workflow/definitions/PreprocessWorkflow', () => ({
     createPreprocessWorkflow: () => ({ name: 'PreprocessResultTest', steps: [] })
 }));
+vi.mock('@/integrations/tavern', () => ({ injectMessage: vi.fn() }));
 
 beforeEach(() => {
     vi.restoreAllMocks();
@@ -47,6 +49,74 @@ async function processDecision(recalls: unknown, output?: string) {
 }
 
 describe('Agentic 决策与用户正文的边界', () => {
+    it.each(['{"recalls":[{"id":"missing-event","score":0.9}]}', ''])('关键词零命中复查以原输入和上一决策 %s 只调用一次工作流', async previousDecision => {
+        const recalls = [{ id: 'evt_retry', score: 0.9, reason: '钟楼的约定' }];
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(decisionContext(recalls));
+        const result = await preprocessor.process('接着说', {
+            recallRetry: { previousDecision, query: '钟楼的归还约定' },
+        });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run.mock.calls[0][1]?.input).toMatchObject({
+            text: '接着说', directoryQuery: '钟楼的归还约定',
+            previousOutput: `<recall_decision>${previousDecision || '{"recalls":[]}'}</recall_decision>`,
+            feedback: expect.stringMatching(/关键词兜底.*未命中/),
+        });
+        expect(run.mock.calls[0][1]?.input.feedback).toContain('唯一一次复查');
+        expect(result).toMatchObject({ success: true, agenticRecalls: recalls, output: null });
+    });
+
+    it('关键词零命中复查仍为空时不再触发自动空决策复查', async () => {
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(decisionContext([]));
+        const result = await preprocessor.process('接着说', {
+            recallRetry: { previousDecision: '{"recalls":[]}', query: '钟楼的归还约定' },
+        });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(result).toMatchObject({ success: true, agenticRecalls: [], output: null });
+    });
+
+    it('关键词零命中复查返回 lookup 时不补查，也不作为有效最终决策', async () => {
+        const context = decisionContext([]);
+        const lookup = '{"recalls":[],"lookup":"钟楼的归还约定"}';
+        context.metadata.directoryLookup = '钟楼的归还约定';
+        context.extractedTags.recall_decision = lookup;
+        context.llmResponse.content = `<recall_decision>${lookup}</recall_decision>`;
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(context);
+        const result = await preprocessor.process('接着说', {
+            recallRetry: { previousDecision: '{"recalls":[]}', query: '钟楼的归还约定' },
+        });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(result.agenticRecalls).toBeUndefined();
+        expect(result.output).toBeNull();
+    });
+
+    it('关键词零命中复查的 skipToInjection 不写入 AI 消息', async () => {
+        vi.mocked(injectMessage).mockClear();
+        const success = vi.spyOn(notificationService, 'success').mockImplementation(() => {});
+        const context = decisionContext([], '不应写入的 AI 消息');
+        context.metadata.skipToInjection = true;
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(context);
+        const result = await preprocessor.process('接着说', {
+            recallRetry: { previousDecision: '{"recalls":[]}', query: '钟楼的归还约定' },
+        });
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(injectMessage).not.toHaveBeenCalled();
+        expect(success).not.toHaveBeenCalled();
+        expect(result.output).toBeNull();
+    });
+
+    it('未指定复查选项时仍兼容原有 skipToInjection 的 AI 消息注入', async () => {
+        vi.mocked(injectMessage).mockClear();
+        const success = vi.spyOn(notificationService, 'success').mockImplementation(() => {});
+        const context = decisionContext([], '原有 AI 消息');
+        context.metadata.skipToInjection = true;
+        const run = vi.spyOn(WorkflowEngine, 'run').mockResolvedValue(context);
+        const result = await preprocessor.process('接着说');
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(injectMessage).toHaveBeenCalledExactlyOnceWith('char', '原有 AI 消息');
+        expect(success).toHaveBeenCalled();
+        expect(result).toMatchObject({ success: true, output: '' });
+    });
+
     it('空决策最多复查一次，仍为空时保留原文供兜底回执使用', async () => {
         const result = await processDecision([]);
         expect(result.success).toBe(true);

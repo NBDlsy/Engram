@@ -39,6 +39,8 @@ export interface RetrievalResult {
     candidates?: any[]; // V1.4: 曝露带分数的候选列表供前端装配
     recalledEntities?: any[]; // V1.4: 曝露通过类脑被召回的实体
     agenticDecisionAccepted?: boolean; // 自动流程还需确认实际召回事件后才应用。
+    /** 本次检索已推进类脑状态，供同轮复查避免重复更新；不持久化。 */
+    brainRoundApplied?: boolean;
     skippedReason?: string; // V1.4.4: 召回短路原因（如无可召回对象）
     selectionStats?: RecallSelectionStats;
     filteredRecalls?: FilteredRecallItem[];
@@ -137,7 +139,7 @@ class Retriever {
     async search(
         userInput: string,
         unifiedQueries?: string[],
-        options?: { skipContext?: boolean; mode?: string; isManualTest?: boolean; keywordFallback?: boolean }
+        options?: { skipContext?: boolean; mode?: string; isManualTest?: boolean; keywordFallback?: boolean; skipBrainUpdate?: boolean }
     ): Promise<RetrievalResult> {
         Logger.debug(LogModule.RAG_INJECT, '>>> Retriever.search 被调用 <<<', {
             input: userInput.substring(0, 20),
@@ -207,7 +209,8 @@ class Retriever {
         if (recallConfig.enabled || recallConfig.useKeywordRecall) {
             return this.hybridSearch(userInput, unifiedQueries, recallConfig, {
                 scanContext, intentContext, chatId, mode: options?.keywordFallback ? 'keyword' : options?.mode,
-                isManualTest: options?.isManualTest, storyState: story.state, storyReplay: story.stats
+                isManualTest: options?.isManualTest, skipBrainUpdate: options?.skipBrainUpdate,
+                storyState: story.state, storyReplay: story.stats
             });
         }
 
@@ -220,7 +223,7 @@ class Retriever {
         unifiedQueries: string[] | undefined,
         config: RecallConfig,
         queryContext?: {
-            scanContext?: string; intentContext?: string; chatId?: string | null; mode?: string; isManualTest?: boolean
+            scanContext?: string; intentContext?: string; chatId?: string | null; mode?: string; isManualTest?: boolean; skipBrainUpdate?: boolean
             storyState?: StoryState;
             storyReplay?: StoryReplayStats;
         }
@@ -245,7 +248,8 @@ class Retriever {
                     intentContext: queryContext?.intentContext,
                     unifiedQueries,
                     mode: queryContext?.mode || 'hybrid',
-                    isManualTest: queryContext?.isManualTest
+                    isManualTest: queryContext?.isManualTest,
+                    skipBrainUpdate: queryContext?.skipBrainUpdate
                 }
             });
 
@@ -255,7 +259,8 @@ class Retriever {
                 steps: context.metadata.stepsExecuted
             });
 
-            return context.output as RetrievalResult || { entries: [], nodes: [] };
+            return { ...(context.output as RetrievalResult || { entries: [], nodes: [] }),
+                brainRoundApplied: Boolean(context.data?.brainStats) };
         } catch (error: any) {
             Logger.error(LogModule.RAG_INJECT, 'Hybrid Search 工作流遭遇毁灭性失败', {
                 error: error.message,
@@ -276,7 +281,7 @@ class Retriever {
      */
     async agenticSearch(
         recalls: AgenticRecall[],
-        options?: { mode?: string; isManualTest?: boolean; scanQuery?: string; query?: string }
+        options?: { mode?: string; isManualTest?: boolean; scanQuery?: string; query?: string; skipBrainUpdate?: boolean }
     ): Promise<RetrievalResult> {
         const startTime = Date.now();
         const emptyResult = (accepted: boolean): RetrievalResult => ({
@@ -336,10 +341,12 @@ class Retriever {
                 intentContext: [this.getRecentContext(2), storyRetrievalContext(story.state, options?.query || '')].filter(Boolean).join('\n') || undefined,
                 unifiedQueries: requested.filter(recall => eventMap.has(recall.id)).map(recall => recall.reason).filter(Boolean),
                 mode: options?.mode || 'agentic',
-                isManualTest: options?.isManualTest
+                isManualTest: options?.isManualTest,
+                skipBrainUpdate: options?.skipBrainUpdate
             }
         });
-        return { ...context.output as RetrievalResult, agenticDecisionAccepted: true };
+        return { ...context.output as RetrievalResult, agenticDecisionAccepted: true,
+            brainRoundApplied: Boolean(context.data?.brainStats) };
     }
 
     /**

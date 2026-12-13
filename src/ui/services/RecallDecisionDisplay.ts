@@ -11,9 +11,9 @@ import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECE
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
-    /** 模型原始决策兼容数据，不用于聊天面板展示。 */
+    /** 模型原始决策兼容数据；普通检索留空，不用于聊天面板展示。 */
     decision: string;
-    /** 实际应用事件的展示快照；旧回执缺省时只能展示原始模型决策。 */
+    /** 实际应用事件的展示快照；旧回执缺省时提示重新发送消息。 */
     appliedDecision?: string;
     status: 'applied' | 'fallback' | 'not_applied';
     events: number;
@@ -553,11 +553,14 @@ export class RecallDecisionDisplay {
             receipt.dataset.testid = 'agentic-recall-receipt';
             const heading = document.createElement('div');
             heading.className = 'engram-recall-status';
-            const status = record.status === 'applied' ? '已应用' : record.status === 'fallback' ? '未采用，已兜底' : '未应用';
-            const count = record.status === 'applied' && record.events === 0
+            const agentic = Boolean(record.decision.trim()) || record.status === 'fallback';
+            const status = record.status === 'applied'
+                ? !agentic && record.events === 0 ? '未命中' : '已应用'
+                : record.status === 'fallback' ? '未采用，已兜底' : '未应用';
+            const count = agentic && record.status === 'applied' && record.events === 0
                 ? ' · 空决策（0 条事件）'
                 : record.status !== 'not_applied' ? ` · ${record.events} 条事件` : '';
-            heading.textContent = `Agentic 召回 · ${status}${count}`;
+            heading.textContent = `${agentic ? 'Agentic 召回' : '记忆召回'} · ${status}${count}`;
             // 具体失败或未采用原因保留为提示，不再重复占用一行正文。
             heading.title = record.detail;
             receipt.append(heading);

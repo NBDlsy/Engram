@@ -12,7 +12,7 @@ import { SettingsManager } from '@/config/settings';
 import { LogModule, Logger } from '@/core/logger';
 import { RobustJsonParser } from '@/core/utils/JsonParser';
 import { notificationService } from '@/ui/services/NotificationService';
-import type { PreprocessingConfig, PreprocessingResult } from './types';
+import type { PreprocessingConfig, PreprocessingOptions, PreprocessingResult } from './types';
 import { DEFAULT_PREPROCESSING_CONFIG } from './types';
 import { getCurrentChatId } from '@/integrations/tavern/core/context';
 
@@ -52,7 +52,7 @@ class Preprocessor {
      * @param userInput 用户原始输入
      * @returns 预处理结果
      */
-    async process(userInput: string): Promise<PreprocessingResult> {
+    async process(userInput: string, options: PreprocessingOptions = {}): Promise<PreprocessingResult> {
         const startTime = Date.now();
         const config = this.getConfig();
 
@@ -99,21 +99,29 @@ class Preprocessor {
                     ...(directoryQuery ? { directoryQuery } : {}),
                     ...(previousDecision ? {
                         previousOutput: `<recall_decision>${previousDecision}</recall_decision>`,
-                        feedback: '上一次 Agentic 召回为空。这是本轮唯一一次复查，请重新检查当前输入、近期对话和记忆目录中的角色、地点、约定及指代关系。只选择目录中确实相关的事件 ID，不要为凑数量选择无关事件；沿用原有输出格式，不再请求 lookup 补查。'
+                        feedback: options.recallRetry
+                            ? '上一次 Agentic 召回和关键词兜底均未命中事件。这是关键词兜底后的唯一一次复查，请结合当前输入、近期对话和记忆目录重新检查角色、地点、约定及指代关系；可修正 query 增强词。只选择目录中确实相关的事件 ID，不要为凑数量选择无关事件；沿用原有输出格式，不再请求 lookup 补查。'
+                            : '上一次 Agentic 召回为空。这是本轮唯一一次复查，请重新检查当前输入、近期对话和记忆目录中的角色、地点、约定及指代关系。只选择目录中确实相关的事件 ID，不要为凑数量选择无关事件；沿用原有输出格式，不再请求 lookup 补查。'
                     } : {})
                 },
                 trigger: 'auto'
             });
             };
-            let context = await runWorkflow();
+            const retry = options.recallRetry;
+            let context = retry
+                ? await runWorkflow(retry.query || userInput, retry.previousDecision || '{"recalls":[]}')
+                : await runWorkflow();
             const initialQuery = context.extractedTags?.query;
-            let agenticRetried = false;
-            if (context.metadata.directoryLookup) {
+            let agenticRetried = Boolean(retry);
+            if (retry && (context.metadata.directoryLookup || context.metadata.skipToInjection)) {
+                throw new Error('召回复查未返回最终决策，回退本地检索');
+            }
+            if (!retry && context.metadata.directoryLookup) {
                 Logger.info(LogModule.PREPROCESS, '目录不足，执行一次显式补查', { query: context.metadata.directoryLookup });
                 agenticRetried = true;
                 context = await runWorkflow(context.metadata.directoryLookup);
                 if (context.metadata.directoryLookup) {throw new Error('补查后仍无法确定事件，回退本地检索');}
-            } else if (!context.metadata.skipToInjection && SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG) {
+            } else if (!retry && !context.metadata.skipToInjection && SettingsManager.get('apiSettings')?.recallConfig?.useAgenticRAG) {
                 const decision = context.extractedTags?.recall_decision;
                 const parsed = decision ? RobustJsonParser.parse(decision) : null;
                 if (Array.isArray(parsed?.recalls) && parsed.recalls.length === 0

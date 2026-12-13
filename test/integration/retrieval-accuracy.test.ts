@@ -160,6 +160,71 @@ describe('Agentic 关键词兜底', () => {
 });
 
 describe('类脑共存、保护记录与预算开关', () => {
+    it.each(['agentic', 'keyword'] as const)('首次只命中实体后的 %s 复查仍选出事件，但不重复更新类脑', async mode => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        config.selection = { minScore: 0, maxTokens: 0 };
+        await getDbForChat(chatId).entities.put(entityNode('alice', 'Alice'));
+        await getDbForChat(chatId).events.put(eventNode('retry-event', 'Bob'));
+        const initial = await retriever.search('Alice', undefined, { keywordFallback: true, skipContext: true });
+        expect(initial.nodes).toEqual([]);
+        expect(initial.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+        expect(initial.brainRoundApplied).toBe(true);
+        const round = brainRecallCache.getCurrentRound();
+        const snapshot = structuredClone(brainRecallCache.getShortTermSnapshot());
+        expect(snapshot.find(slot => slot.id === 'alice')?.recallCount).toBe(1);
+        const nextRound = vi.spyOn(brainRecallCache, 'nextRound');
+        const process = vi.spyOn(brainRecallCache, 'process');
+        const persist = vi.spyOn(brainRecallCache, 'persist');
+
+        const retried = mode === 'agentic'
+            ? await retriever.agenticSearch([{ id: 'retry-event', score: 0.9, reason: '复查确认' }],
+                { query: 'Alice', skipBrainUpdate: true })
+            : await retriever.search('Alice', ['Bob'], { keywordFallback: true, skipContext: true, skipBrainUpdate: true });
+        expect(retried.nodes.map(event => event.id)).toEqual(['retry-event']);
+        expect(retried.recalledEntities?.map(entity => entity.id)).toEqual(['alice']);
+        expect(retried.brainRoundApplied).toBe(false);
+        expect(brainRecallCache.getCurrentRound()).toBe(round);
+        expect(brainRecallCache.getShortTermSnapshot()).toEqual(snapshot);
+        expect(nextRound).not.toHaveBeenCalled();
+        expect(process).not.toHaveBeenCalled();
+        expect(persist).not.toHaveBeenCalled();
+        expect(RecallLogService.log).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(RecallLogService.log).mock.calls[1][0].mode).toBe(mode);
+    });
+
+    it('首次候选被最终阈值筛空后的复查保留原类脑强度和召回次数', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        config.selection = { minScore: 1, maxTokens: 0 };
+        await getDbForChat(chatId).events.put(eventNode('retry-event'));
+        const initial = await retriever.search('Alice', undefined, { keywordFallback: true, skipContext: true });
+        expect(initial.nodes).toEqual([]);
+        expect(initial.selectionStats?.candidateEvents).toBe(1);
+        expect(initial.brainRoundApplied).toBe(true);
+        const round = brainRecallCache.getCurrentRound();
+        const snapshot = structuredClone(brainRecallCache.getShortTermSnapshot());
+        expect(snapshot.find(slot => slot.id === 'retry-event')?.recallCount).toBe(1);
+        const retried = await retriever.agenticSearch([{ id: 'retry-event', score: 0.9, reason: '复查确认' }],
+            { query: 'Alice', skipBrainUpdate: true });
+        expect(retried.nodes.map(event => event.id)).toEqual(['retry-event']);
+        expect(brainRecallCache.getCurrentRound()).toBe(round);
+        expect(brainRecallCache.getShortTermSnapshot()).toEqual(snapshot);
+        expect(RecallLogService.log).toHaveBeenCalledTimes(2);
+    });
+
+    it('首次没有候选时不标记类脑已更新，后续普通检索照常推进类脑', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        config.selection = { minScore: 0, maxTokens: 0 };
+        const initial = await retriever.search('Alice', undefined, { keywordFallback: true, skipContext: true });
+        expect(initial.brainRoundApplied).toBe(false);
+        expect(brainRecallCache.getCurrentRound()).toBe(0);
+        await getDbForChat(chatId).events.put(eventNode('normal-event'));
+        const recalled = await retriever.search('Alice', undefined, { keywordFallback: true, skipContext: true });
+        expect(recalled.nodes.map(event => event.id)).toEqual(['normal-event']);
+        expect(recalled.brainRoundApplied).toBe(true);
+        expect(brainRecallCache.getCurrentRound()).toBe(1);
+        expect(brainRecallCache.getShortTermSnapshot().find(slot => slot.id === 'normal-event')?.recallCount).toBe(1);
+    });
+
     it.each([21, 23])('Agentic 模型返回 %s 条时，最终事件上限 20 必须保留得分最高的 20 条', async count => {
         config.useAgenticRAG = true;
         config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true, workingLimit: 20, shortTermLimit: 20 };

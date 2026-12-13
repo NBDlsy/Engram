@@ -351,11 +351,11 @@ class Injector {
             params.signal?.addEventListener('abort', cancel, { once: true });
 
             try {
+                if (targetSource === 'chat') {recallDecisionDisplay.clearMessage(lastMessage);}
                 // 1. 预处理 (如果启用 且 自动触发开启)
                 if (recallConfig.usePreprocessing && preprocessorConfig.enabled && preprocessorConfig.autoTrigger
                     && !(isRetry && wasProcessed)) {
                     try {
-                        if (targetSource === 'chat') {recallDecisionDisplay.clearMessage(lastMessage);}
                         // 设置用户输入到宏缓存
                         MacroService.setUserInput(userInput);
                         await MacroService.refreshCache();
@@ -363,6 +363,7 @@ class Injector {
 
                         preprocessResult = await preprocessor.process(userInput);
                         if (!isCurrent()) {return;}
+                        if (!preprocessResult.success && preprocessResult.error === '用户取消') {return;}
 
                         const decision = preprocessResult.recallDecision
                             ?? regexProcessor.captureTag(preprocessResult.rawOutput || '', 'recall_decision');
@@ -413,6 +414,9 @@ class Injector {
                 // 2. RAG 召回 (如果启用)
                 if (!isCurrent()) {return;}
                 if (shouldTriggerRecall) {
+                    // 回执跟随实际召回，不依赖预处理是否返回模型决策。
+                    decisionReceipt ??= { decision: '', status: 'not_applied', events: 0,
+                        detail: '本轮召回尚未应用。' };
                     try {
                         let ragHandled = false;
                         let keywordFallback = recallConfig.useAgenticRAG && preprocessResult?.success === true
@@ -459,18 +463,69 @@ class Injector {
 
                         if (!isCurrent()) {return;}
                         if (!ragHandled && (recallConfig.enabled || recallConfig.useKeywordRecall)) {
-                            const enhancedQueries = queries.length > 0 ? queries : undefined;
-                            const recallResult = keywordFallback
+                            let enhancedQueries = queries.length > 0 ? queries : undefined;
+                            let recallResult = keywordFallback
                                 ? await retriever.search(userInput, enhancedQueries, { keywordFallback: true, mode: 'keyword' })
                                 : await retriever.search(userInput, enhancedQueries);
+                            if (!isCurrent()) {return;}
+                            let retryDetail = '';
+                            if (recallResult.nodes.length === 0 && recallConfig.useAgenticRAG
+                                && recallConfig.usePreprocessing && preprocessorConfig.enabled && preprocessorConfig.autoTrigger
+                                && !(isRetry && wasProcessed)) {
+                                retryDetail = '关键词兜底未命中，已追加一次召回复查。';
+                                Logger.info(LogModule.RAG_INJECT, '关键词兜底未命中，追加一次召回复查');
+                                // 首次检索可能已处理实体或被最终预算淘汰的事件；复查不重复推进类脑。
+                                const retryOptions = recallResult.brainRoundApplied ? { skipBrainUpdate: true } : {};
+                                try {
+                                    const retried = await preprocessor.process(userInput, { recallRetry: {
+                                        previousDecision: decisionReceipt.decision,
+                                        query: enhancedQueries?.join(' ') || userInput
+                                    } });
+                                    if (!isCurrent()) {return;}
+                                    if (!retried.success && retried.error === '用户取消') {return;}
+                                    if (retried.success) {
+                                        const decision = retried.recallDecision
+                                            ?? regexProcessor.captureTag(retried.rawOutput || '', 'recall_decision');
+                                        if (decision) {decisionReceipt.decision = decision;}
+                                        if (Array.isArray(retried.agenticRecalls) && retried.agenticRecalls.length > 0) {
+                                            const result = await retriever.agenticSearch(retried.agenticRecalls,
+                                                { query: userInput, ...retryOptions });
+                                            if (!isCurrent()) {return;}
+                                            if ((result.agenticDecisionAccepted ?? result.nodes.length > 0) && result.nodes.length > 0) {
+                                                recallResult = result;
+                                                ragHandled = true;
+                                            }
+                                        }
+                                        const query = retried.query?.trim();
+                                        if (!ragHandled && query && query !== userInput.trim() && !queries.includes(query)) {
+                                            enhancedQueries = [...queries, query];
+                                            recallResult = await retriever.search(userInput, enhancedQueries,
+                                                { keywordFallback: true, mode: 'keyword', ...retryOptions });
+                                            if (!isCurrent()) {return;}
+                                        }
+                                    }
+                                } catch (error) {
+                                    if (!isCurrent()) {return;}
+                                    Logger.warn(LogModule.RAG_INJECT, '关键词兜底后的召回复查失败，保留本地结果', error);
+                                }
+                                if (!ragHandled) {keywordFallback = true;}
+                            }
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
                             if (decisionReceipt) {
-                                decisionReceipt.status = 'fallback';
+                                decisionReceipt.status = ragHandled ? 'applied'
+                                    : keywordFallback || decisionReceipt.decision ? 'fallback' : 'applied';
                                 Object.assign(decisionReceipt, appliedRecallReceipt(recallResult));
-                                decisionReceipt.detail = keywordFallback
+                                decisionReceipt.detail = retryDetail + (ragHandled
+                                    ? `召回复查命中，注入 ${recallResult.nodes.length} 条事件。`
+                                    : keywordFallback
                                     ? `Agentic 未召回事件，已执行关键词兜底，${recallResult.nodes.length
                                         ? `注入 ${recallResult.nodes.length} 条事件。` : '未命中相关事件。'}`
-                                    : `本轮决策未采用，已使用普通检索，注入 ${recallResult.nodes.length} 条事件。`;
+                                    : decisionReceipt.decision
+                                        ? `本轮决策未采用，已使用普通检索，注入 ${recallResult.nodes.length} 条事件。`
+                                        : `本轮已执行普通检索，${recallResult.nodes.length
+                                            ? `注入 ${recallResult.nodes.length} 条事件。` : '未命中相关事件。'}`);
+                                const limited = recallResult.selectionStats?.filteredCounts['超过最终事件数量'] || 0;
+                                if (ragHandled && limited) {decisionReceipt.detail += `按最终事件上限过滤 ${limited} 条。`;}
                             }
                             Logger.info(LogModule.RAG_INJECT, '传统召回结果已应用', {
                                 events: recallResult.nodes.length,

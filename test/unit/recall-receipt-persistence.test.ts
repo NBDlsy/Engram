@@ -50,6 +50,41 @@ afterEach(async () => {
 });
 
 describe('聊天召回回执持久化', () => {
+    it.each(['本地刷新', '仅服务器恢复', '旧本地迁移'] as const)('没有模型决策的关键词回执在%s后保留最终列表和数量', async source => {
+        const appliedDecision = JSON.stringify({ recalls: [
+            { id: 'keyword-clock', score: 0.9, reason: '本轮关键词：钟楼' },
+            { id: 'keyword-promise', score: 0.8, reason: '本轮关键词：约定' },
+        ] });
+        const keywordReceipt: RecallDecisionReceipt = {
+            decision: '', appliedDecision, status: 'applied', events: 2, detail: '关键词召回已应用，注入 2 条事件。',
+        };
+        const display = new RecallDecisionDisplay(store());
+        display.record(context.chatId, context.chat[0], keywordReceipt);
+        await settle();
+        const saved = serverChat[0].extra[RECALL_RECEIPT_EXTRA_KEY];
+        expect(saved).toMatchObject({ version: 1, chatId: context.chatId, receipt: keywordReceipt });
+        context.chat = structuredClone(serverChat);
+        if (source === '仅服务器恢复') {await db.table('receipt').clear();}
+        if (source === '旧本地迁移') {delete context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY];}
+        context.saveChatConditional.mockClear();
+
+        const restored = new RecallDecisionDisplay(store());
+        await settle();
+        expect(memory(restored)).toHaveLength(1);
+        expect(memory(restored)[0]).toMatchObject(keywordReceipt);
+        const rows = await db.table('receipt').toArray();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].value).toMatchObject(keywordReceipt);
+        expect(context.chat[0].extra[RECALL_RECEIPT_EXTRA_KEY]).toEqual(saved);
+        expect(context.chat[0].mes).toBe('钟楼的约定');
+        if (source === '旧本地迁移') {
+            expect(context.saveChatConditional).toHaveBeenCalledTimes(1);
+            expect(serverChat[0].extra[RECALL_RECEIPT_EXTRA_KEY]).toEqual(saved);
+        } else {
+            expect(context.saveChatConditional).not.toHaveBeenCalled();
+        }
+    });
+
     it('实际列表与模型原始决策分别保存，另一设备仅凭服务器聊天也能恢复', async () => {
         const raw = '{"recalls":[]}';
         const applied = JSON.stringify({ recalls: Array.from({ length: 4 }, (_, index) => ({ id: `actual-${index}`, score: 0.8, reason: '关键词兜底' })) });

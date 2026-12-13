@@ -27,6 +27,11 @@ export interface AgenticRecall {
     reason: string;
 }
 
+/** 召回结果为空后的单次复查；不改变普通预处理调用行为。 */
+export interface PreprocessingOptions {
+    recallRetry?: { previousDecision: string; query: string };
+}
+
 /** 预处理结果 */
 export interface PreprocessingResult {
     /** 是否成功 */

@@ -53,7 +53,7 @@ export const RecallConfigForm: React.FC<RecallConfigFormProps> = ({ config, onCh
                     <div>
                         <label htmlFor="engram-recall-receipt-toggle" className="text-sm font-medium">显示召回回执</label>
                         <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                            在聊天中显示处理状态和决策原文，可沿用“回忆录”显示正则；关闭只隐藏展示，召回仍正常执行。
+                            在聊天中显示关键词、普通检索和 Agentic 的处理状态及最终召回列表，可沿用“回忆录”显示正则；关闭只隐藏展示，召回仍正常执行。
                         </p>
                     </div>
                     <Switch id="engram-recall-receipt-toggle" checked={config.showRecallReceipt ?? true}

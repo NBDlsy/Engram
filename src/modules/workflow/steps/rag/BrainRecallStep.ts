@@ -39,7 +39,7 @@ export class BrainRecallStep implements IStep {
         const protectedEventIds = new Set(protectedEvents.map(candidate => candidate.id));
         const protectedEntityIds = new Set(keywordEntityIds.filter(candidate => entityMap.get(candidate.id)?.is_locked).map(candidate => candidate.id));
 
-        if (brainConfig.enabled && !context.input?.isManualTest && chatId && corpus) {
+        if (brainConfig.enabled && !context.input?.isManualTest && !context.input?.skipBrainUpdate && chatId && corpus) {
             await brainRecallCache.prepare(chatId, corpus, () => {WorkflowEngine.assertActive(context); return true;});
             WorkflowEngine.assertActive(context);
             brainRecallCache.setConfig(brainConfig);
@@ -141,7 +141,7 @@ export class BrainRecallStep implements IStep {
                 isWorkingMemory: brainResults.length
             });
         } else {
-            // V1.4.1: 类脑引擎未启用，执行降级透传
+            // 未启用类脑或本轮已经更新时，保留事件与实体候选供最终筛选。
             context.data.recalledEntities = keywordEntityIds
                 .filter(ke => entityMap.has(ke.id))
                 .map(ke => ({
@@ -152,7 +152,9 @@ export class BrainRecallStep implements IStep {
                     _recallWeight: ke.score || 1
                 }));
 
-            Logger.debug(LogModule.RAG_INJECT, '类脑引擎未开启，执行关键词实体直通', {
+            Logger.debug(LogModule.RAG_INJECT, context.input?.skipBrainUpdate
+                ? '本轮类脑已更新，复查保留事件与关键词实体候选'
+                : '类脑引擎未开启，执行关键词实体直通', {
                 entityCount: context.data.recalledEntities?.length || 0
             });
         }
