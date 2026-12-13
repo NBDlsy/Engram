@@ -106,3 +106,7 @@
     white-space: pre-wrap !important;
     overflow-wrap: anywhere;
 }
+
+#chat .engram-recall-decision [data-testid="agentic-recall-result"] pre {
+    max-height: 180px !important;
+}

@@ -42,7 +42,9 @@ function appliedRecallReceipt(result: RetrievalResult): Pick<RecallDecisionRecei
             .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
         const score = typeof candidate?.hybridScore === 'number' && Number.isFinite(candidate.hybridScore)
             ? candidate.hybridScore : baseScores.length ? Math.max(...baseScores) : undefined;
+        const title = typeof node.structured_kv?.event === 'string' ? node.structured_kv.event.trim() : '';
         return { id: node.id,
+            ...(title ? { title } : {}),
             ...(typeof node.summary === 'string' ? { summary: node.summary } : {}),
             ...(typeof score === 'number' && Number.isFinite(score) ? { score } : {}),
             reason: typeof candidate?.reason === 'string' ? candidate.reason : '' };

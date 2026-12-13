@@ -8,6 +8,7 @@ import { getEventSource } from '@/data/EventIdentity';
 import { DEFAULT_RECALL_CONFIG, getDefaultAPISettings } from '@/config/types/defaults';
 import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECEIPT_WIDTH,
     normalizeRecallReceiptWidth } from '@/config/types/rag';
+import { truncateRecallText } from '@/modules/rag/retrieval/QueryBuilder';
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
@@ -565,9 +566,20 @@ export class RecallDecisionDisplay {
             heading.title = record.detail;
             receipt.append(heading);
             if (record.appliedDecision !== undefined) {
-                const displayed = this.decisionContent(recallDecisionText(record.appliedDecision), index, context.chat.length - index - 1);
+                const view = recallDecisionView(record.appliedDecision);
+                const displayed = this.decisionContent(view.text, index, context.chat.length - index - 1);
                 displayed.dataset.testid = 'agentic-recall-result';
                 receipt.append(displayed);
+                if (view.fullSummaries.length) {
+                    const full = document.createElement('details');
+                    full.dataset.testid = 'agentic-recall-full';
+                    const summary = document.createElement('summary');
+                    summary.textContent = '完整摘要';
+                    const pre = document.createElement('pre');
+                    pre.textContent = view.fullSummaries.join('\n\n');
+                    full.append(summary, pre);
+                    receipt.append(full);
+                }
             } else if (record.status !== 'not_applied') {
                 const notice = document.createElement('div');
                 notice.className = 'engram-recall-source';
@@ -584,16 +596,39 @@ export class RecallDecisionDisplay {
     }
 }
 
-function recallDecisionText(decision: string): string {
+function recallDecisionView(decision: string): { text: string; fullSummaries: string[] } {
     const tagged = decision.trim().match(/^<recall_decision\b[^>]*>([\s\S]*?)<\/recall_decision>$/i);
     try {
-        // 只规范可解析 JSON 的显示形式，存储的回执文本保持不变。
-        const compact = JSON.stringify(JSON.parse(tagged ? tagged[1] : decision));
-        return `<recall_decision>\n${compact}\n</recall_decision>`;
+        const parsed = JSON.parse(tagged ? tagged[1] : decision);
+        const fullSummaries: string[] = [];
+        if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.recalls)) {
+            parsed.recalls = parsed.recalls.map((recall: any) => {
+                if (!recall || typeof recall !== 'object' || Array.isArray(recall)) {return recall;}
+                const { title, ...displayed } = recall;
+                const summary: string = typeof recall.summary === 'string' ? recall.summary : '';
+                const firstLine = summary.split(/\r?\n/).find(line => line.trim())?.trim() || '';
+                // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，保留完整原文供按需查看。
+                const legacyTitle = /:\s*$/.test(firstLine) && /[\r\n]/.test(summary)
+                    ? firstLine.replace(/:\s*$/, '').replace(/\s+\([^()]*\)\s*$/, '')
+                    : firstLine.replace(/^\([^()]*\)\s*/, '');
+                const brief = truncateRecallText((typeof title === 'string' && title.trim() ? title : legacyTitle)
+                    .replace(/\s+/g, ' ').trim(), 60);
+                if (typeof recall.summary === 'string' || brief) {displayed.summary = brief;}
+                if (typeof recall.reason === 'string') {
+                    displayed.reason = truncateRecallText(recall.reason.replace(/\s+/g, ' ').trim(), 100);
+                }
+                if (summary && summary !== brief) {
+                    fullSummaries.push(`${brief || recall.id || '事件'}\n${summary}`);
+                }
+                return displayed;
+            });
+        }
+        // 只缩短展示内容，实际回执、模型原文和注入摘要保持原样。
+        return { text: `<recall_decision>\n${JSON.stringify(parsed)}\n</recall_decision>`, fullSummaries };
     } catch {
         // 无法解析时保留已保存的结果文本。
     }
-    return /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>`;
+    return { text: /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>`, fullSummaries: [] };
 }
 
 function receiptKey(chatId: string, index: number, signature: string): string {

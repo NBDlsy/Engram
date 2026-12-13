@@ -111,6 +111,44 @@ it('实际回执保留节点摘要与顺序，按最终混合分数展示并保�
     expect(context.chat[0].mes).toBe('Alice');
 });
 
+it('简短事件标题取自实际节点，回执仍保存完整摘要和最终分数', async () => {
+    const summary = 'Alice在城门兑现约定。\n' + '完整历史摘要含角色、地点和经过。'.repeat(20)
+        + '\n<script>alert("原始摘要")</script> & <回忆>完整内容</回忆>';
+    const nodes = [{ id: 'titled-event', summary, structured_kv: { event: ' \n 城门约定兑现 \t ' } }];
+    vi.mocked(retriever.search).mockResolvedValue({ nodes, entries: [], candidates: [{
+        id: 'titled-event', summary: '候选摘要不能作为事件标题', title: '候选伪标题',
+        node: { ...nodes[0], summary: '候选摘要', structured_kv: { event: '候选事件主题' } },
+        embeddingScore: 0.9, keywordScore: 0.8, hybridScore: 0.7, reason: '本轮关键词匹配：城门约定',
+    }] } as any);
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledTimes(1);
+    const receipt = display.mock.calls[0][2];
+    expect(JSON.parse(receipt.appliedDecision!).recalls).toEqual([{ id: 'titled-event', summary,
+        title: '城门约定兑现', score: 0.7, reason: '本轮关键词匹配：城门约定' }]);
+    expect(receipt.events).toBe(1);
+    expect(nodes[0].summary).toBe(summary);
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('实际事件主题为空白、非字符串或缺失时，回执不从候选伪造标题', async () => {
+    const nodes = [
+        { id: 'blank-title', summary: '第一条完整摘要', structured_kv: { event: ' \n\t ' } },
+        { id: 'invalid-title', summary: '第二条完整摘要', structured_kv: { event: 42 } },
+        { id: 'missing-title', summary: '第三条完整摘要' },
+    ];
+    vi.mocked(retriever.search).mockResolvedValue({ nodes, entries: [], candidates: nodes.map(node => ({
+        id: node.id, summary: '候选伪摘要', title: '候选伪标题', hybridScore: 0.8, reason: '本轮关键词匹配',
+    })) } as any);
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(JSON.parse(display.mock.calls[0][2].appliedDecision!).recalls).toEqual(nodes.map(node => ({
+        id: node.id, summary: node.summary, score: 0.8, reason: '本轮关键词匹配',
+    })));
+    expect(context.chat[0].mes).toBe('Alice');
+});
+
 it.each(['disabled', 'query', 'failure'])('普通召回没有 Agentic 原文也生成回执（预处理=%s）', async mode => {
     Object.assign(context.extensionSettings.engram.apiSettings.recallConfig, {
         enabled: true, useAgenticRAG: false, usePreprocessing: mode !== 'disabled',
