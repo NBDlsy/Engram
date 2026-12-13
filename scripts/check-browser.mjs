@@ -340,8 +340,8 @@ try {
         { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
         { name: '窄屏回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, mobile: true },
         { name: '酒馆正则仅展示最终列表及紧凑排版', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, decisionNative: true, mobile: true },
-        { name: '八条长摘要总结展示、完整折叠与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
-        { name: '窄屏八条长摘要总结展示、完整折叠与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
+        { name: '八条长摘要回执单行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
+        { name: '窄屏八条长摘要回执单行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
         { name: 'Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true },
         { name: '窄屏 Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true, mobile: true },
         { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
@@ -682,8 +682,14 @@ try {
                     assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-original"], [data-testid="agentic-recall-model"]').length`), 0, '聊天面板不显示模型原始决策');
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('模型原始决策')`), false, '不再显示原始决策标题');
                 };
+                const readMain = () => evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).map(item => ({
+                    id: item.getAttribute('data-recall-id'),
+                    ...(item.hasAttribute('data-recall-score') ? { score: Number(item.getAttribute('data-recall-score')) } : {}),
+                    summary: item.querySelector('.engram-recall-summary')?.textContent || '',
+                    reason: item.querySelector('.engram-recall-reason')?.textContent.replace(/^ · /, '') || ''
+                }))`);
                 const assertAppliedPayload = async () => {
-                    const displayed = await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                    const displayed = await readMain();
                     const actual = await evaluate(`JSON.parse(window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`);
                     assert.deepEqual(displayed.map(item => ({ id: item.id, score: item.score })),
                         actual.map(item => ({ id: item.id, score: item.score })), '总结展示保持实际 ID、最终分数和顺序');
@@ -719,10 +725,13 @@ try {
                         assert.equal(item.score, Number.isFinite(scored.hybridScore) ? scored.hybridScore : Math.max(...fallback), '回执评分必须与实际召回日志的最终分数一致');
                         assert.notEqual(item.summary, item.reason, '匹配理由不能代替事件正文');
                     }
-                    assert.ok(await evaluate(`(() => {
-                        const full = document.querySelector('[data-testid="agentic-recall-full"]');
-                        return !full || (!full.open && full.getBoundingClientRect().height <= 40);
-                    })()`), '完整摘要默认关闭且正文不占版面');
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-full"]').length`), 0, '面板不创建完整摘要区域');
+                    assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-result"] pre').length`), 0, '主回忆录使用行列表');
+                    assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).every(item => {
+                        const raw = item.getAttribute('data-recall-score');
+                        const score = item.querySelector('.engram-recall-score');
+                        return !raw || (score?.textContent === Number(raw).toFixed(3) && score.title.includes(raw) && item.title.includes(raw));
+                    })`), '评分显示三位小数，精确原分保留在属性和提示中');
                     assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0, '摘要中的标签不能变成可执行内容');
                     assert.equal(await evaluate('Boolean(window.__receiptSummaryExecuted)'), false, '摘要中的事件处理器不能执行');
                     return actual;
@@ -736,22 +745,36 @@ try {
                     const saved = await assertAppliedPayload();
                     assert.equal(saved.length, 8);
                     assert.deepEqual(saved.map(item => item.summary), compactEntries.map(event => event.summary), '完整八条正文仍随实际回执保存');
-                    const readMain = () => evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
                     const main = await readMain();
                     assert.deepEqual(main.map(item => item.summary), compactEntries.map(event => event.structured_kv.event), '主列表使用固定事件标题');
                     assert.ok(main.every(item => !item.reason.includes('理由尾部哨兵')), '长理由也收窄为简短说明');
                     await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] summary').click()`);
-                    assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.includes('长正文哨兵')`), false, '展开主回忆录不铺开长摘要');
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] pre').getBoundingClientRect().height <= 181`), '主总结内容高度不超过180px并允许1px测量误差');
+                    assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('长正文哨兵')`), false, '面板不铺开长摘要正文');
+                    const assertRows = async () => {
+                        assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] .engram-recall-list').getBoundingClientRect().height <= 181`), '单行列表高度不超过180px并允许1px测量误差');
+                        assert.ok(await evaluate(`Array.from(document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item')).every(item => {
+                            const rect = item.getBoundingClientRect();
+                            const text = item.querySelector('.engram-recall-text');
+                            const textStyle = getComputedStyle(text);
+                            const textRect = text.getBoundingClientRect();
+                            const summary = item.querySelector('.engram-recall-summary');
+                            const reason = item.querySelector('.engram-recall-reason');
+                            return rect.height <= 36 && rect.left >= -1 && rect.right <= innerWidth + 1
+                                && textStyle.whiteSpace === 'nowrap' && textStyle.textOverflow === 'ellipsis'
+                                && textStyle.overflow === 'hidden' && textRect.left >= rect.left - 1 && textRect.right <= rect.right + 1
+                                && [summary, reason].every(span => {
+                                    const style = getComputedStyle(span);
+                                    return style.whiteSpace === 'nowrap' && span.getClientRects().length <= 1
+                                        && span.getBoundingClientRect().height <= parseFloat(style.lineHeight) + 1;
+                                });
+                        })`), '每条概述和理由保持单行省略号，窄屏不横向溢出');
+                        assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-full"]').length`), 0);
+                    };
+                    await assertRows();
                     assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').getBoundingClientRect().height <= 400`), '八条总结在桌面和窄屏都保持有界高度');
                     assert.ok(await evaluate(`window.__decisionDisplayCalls.every(call => !call.text.includes('长正文哨兵') && !call.text.includes('理由尾部哨兵'))`), '原生正则只接收总结文本');
                     const raw = selected.replace(/^<recall_decision>|<\/recall_decision>$/g, '').trim();
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`), raw, '主显示收窄不改写模型原始决策');
-                    await evaluate(`document.querySelector('[data-testid="agentic-recall-full"] summary').click()`);
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-full"]').open`));
-                    for (let index = 0; index < 8; index++) {
-                        assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-full"] pre').textContent.includes(${JSON.stringify(compactEntries[index].summary)})`), '按需查看每条完整原文');
-                    }
                     assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0);
                     assert.equal(await evaluate('Boolean(window.__receiptSummaryExecuted)'), false);
                     await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 8`);
@@ -766,21 +789,22 @@ try {
                         window.__beforeCompactReload = true; })()`);
                     await call('Page.reload', { ignoreCache: true });
                     await waitFor(`document.readyState === 'complete' && window.__beforeCompactReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
-                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
+                    await waitFor(`document.querySelectorAll('[data-testid="agentic-recall-result"] .engram-recall-item').length === 8`);
                     const legacy = await assertAppliedPayload();
                     assert.deepEqual(legacy.map(item => item.summary), saved.map(item => item.summary), '旧快照的完整原文刷新后仍保留');
                     assert.ok(legacy.every(item => item.title === undefined), '按旧1.5.30无标题快照验证兼容');
                     assert.deepEqual((await readMain()).map(item => item.summary), Array.from({ length: 8 }, (_, index) => '旧版简述 ' + index), '旧快照从固定首行标题恢复总结');
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`), raw);
                     assert.equal(await evaluate('window.__decisionCalls'), 0, '旧快照恢复和总结展示不调用模型');
-                    await evaluate(`document.querySelector('[data-testid="agentic-recall-full"] summary').click()`);
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-full"] pre').textContent.includes('完整正文尾部 7')`));
+                    await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] summary').click()`);
+                    await assertRows();
+                    assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('完整正文尾部')`), false, '旧快照刷新也不创建完整正文区域');
                     assert.deepEqual(await evaluate('window.__errors'), []);
                     console.log(`PASS ${scenario.name}`);
                     continue;
                 }
                 if (scenario.keywordReceipt) {
-                    const readList = () => evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                    const readList = readMain;
                     await makeQuestion('Alice 在钟楼里的旧约定', '');
                     await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), '记忆召回 · 已应用 · 1 条事件');
@@ -798,7 +822,7 @@ try {
                         window.__beforeKeywordReload = true; })()`);
                     await call('Page.reload', { ignoreCache: true });
                     await waitFor(`document.readyState === 'complete' && window.__beforeKeywordReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
-                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] .engram-recall-item')`);
                     assert.deepEqual((await readList()).map(item => item.id), ['receipt-event'], '刷新从服务器消息恢复关键词实际列表');
                     assert.deepEqual(await assertAppliedPayload(), applied, '刷新恢复完整关键词正文和最终分数');
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), '记忆召回 · 已应用 · 1 条事件');
@@ -831,7 +855,7 @@ try {
                         await makeQuestion('请回忆那晚他许下的承诺', empty);
                         await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === ${JSON.stringify(hit ? 'applied' : 'fallback')}`);
                         assert.equal(await evaluate('window.__decisionCalls'), previousCalls + 3, '首次空决策复查和关键词零命中复查各执行一次');
-                        const actual = await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                        const actual = await readMain();
                         assert.deepEqual(actual.map(item => item.id), hit ? ['receipt-event'] : [], '最终列表反映零命中后的实际复查结果');
                         assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('关键词兜底未命中，已追加一次召回复查')`));
                         assert.ok(await evaluate(`window.__decisionRequests.at(-1).find(prompt => prompt.role === 'user').content.includes('关键词兜底后的唯一一次复查')`), '零命中复查携带明确反馈');
@@ -845,7 +869,7 @@ try {
                     continue;
                 }
                 if (scenario.receiptCounts) {
-                    const readList = testid => evaluate(`JSON.parse(document.querySelector('[data-testid="${testid}"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls`);
+                    const readList = readMain;
                     for (const { modelCount, appliedCount } of [{ modelCount: 0, appliedCount: 4 }, { modelCount: 7, appliedCount: 2 }, { modelCount: 2, appliedCount: 5 }]) {
                         await evaluate(`window.SillyTavern.getContext().chat = []`);
                         await fireDecisionEvent('message_deleted', [0]);
@@ -863,13 +887,11 @@ try {
                         await assertFinalOnly();
                         assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('missing-model-')`), false, '未采用的候选不出现在聊天面板');
                         const layout = await evaluate(`(() => {
-                            const main = document.querySelector('[data-testid="agentic-recall-result"] pre');
-                            const payload = element => element.textContent.replace(/<\\/?recall_decision>/g, '').trim();
-                            return { mainLines: payload(main).split('\\n').length,
-                                folds: Number(main.closest('[data-testid="agentic-recall-result"]').matches('details'))
-                                    + main.closest('[data-testid="agentic-recall-result"]').querySelectorAll('details').length };
+                            const main = document.querySelector('[data-testid="agentic-recall-result"]');
+                            return { rows: main.querySelectorAll('.engram-recall-item').length,
+                                folds: Number(main.matches('details')) + main.querySelectorAll('details').length };
                         })()`);
-                        assert.equal(layout.mainLines, 1, '实际列表使用紧凑 JSON');
+                        assert.equal(layout.rows, appliedCount, '每条实际召回对应一行');
                         assert.equal(layout.folds, 1, '主总结保持单层折叠');
                         assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`),
                             raw.replace(/^<recall_decision>|<\/recall_decision>$/g, '').trim(), '保留旧回执存储格式兼容');
@@ -888,7 +910,7 @@ try {
                         window.__beforeReceiptCountReload = true; })()`);
                     await call('Page.reload', { ignoreCache: true });
                     await waitFor(`document.readyState === 'complete' && window.__beforeReceiptCountReload !== true && window.__browserRun === ${JSON.stringify(run)}`);
-                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] pre')`);
+                    await waitFor(`!!document.querySelector('[data-testid="agentic-recall-result"] .engram-recall-item')`);
                     assert.equal((await readList('agentic-recall-result')).length, 5);
                     assert.deepEqual(await assertAppliedPayload(), savedPayload, '兜底刷新恢复相同的实际摘要和最终分数');
                     await assertFinalOnly();
@@ -919,7 +941,7 @@ try {
                         assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 20 条事件');
                         assert.ok(await evaluate(`document.querySelector('.engram-recall-status').title.includes('过滤 ${count - 20} 条')`));
                         assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.events`), 20);
-                        assert.equal(await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, '')).recalls.length`), 20, '主列表展示实际应用事件');
+                        assert.equal((await readMain()).length, 20, '主列表展示实际应用事件');
                         await assertFinalOnly();
                     }
                     assert.equal(await evaluate('window.__decisionCalls'), 2, '超限由本地截断，不追加模型调用');
@@ -1085,7 +1107,7 @@ try {
                     const decisionTag = new RegExp('^<recall_decision>(.*)</recall_decision>$', 's');
                     const formattedDecision = decisionTag.exec(formatting[0].text);
                     assert.ok(formattedDecision, '完整标签应交给用户的显示正则');
-                    assert.deepEqual(JSON.parse(formattedDecision[1]), await evaluate(`JSON.parse(document.querySelector('[data-testid="agentic-recall-result"] pre').textContent.replace(/<\\/?recall_decision>/g, ''))`), '显示正则只收到实际召回的总结文本');
+                    assert.deepEqual(JSON.parse(formattedDecision[1]).recalls, await readMain(), '显示正则只收到实际召回的总结文本');
                     if (scenario.decisionNative) {
                         assert.equal(formatting[0].option.message_id, 0);
                         assert.equal(formatting[0].isUser, true, '应沿用用户输入的正则作用范围');
@@ -1095,9 +1117,9 @@ try {
                         assert.equal(formatting[0].option.depth, 0);
                     }
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').tagName`), 'DIV', '已有折叠规则时不再增加外层折叠');
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('window.__decisionHtmlExecuted')`), '代码区域应保留决策原文中的标签文字');
+                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] .engram-recall-reason').textContent.includes('window.__decisionHtmlExecuted')`), '理由区域保留标签文字且不执行');
                 }
-                assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`));
+                assert.equal((await readMain())[0].id, 'receipt-event');
                 assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] .engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 1 条事件');
                 assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"] > p').length`), 0, '不再额外显示重复的状态说明');
                 assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-receipt"] > .engram-recall-status').length`), 1, '只显示一行状态');
@@ -1105,7 +1127,7 @@ try {
                 assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录', '显示正则不可用时也提供回忆录折叠框');
                 assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0, '决策原文应转义展示');
                 assert.equal(await evaluate('Boolean(window.__decisionHtmlExecuted)'), false);
-                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#chat .engram-recall-decision, #chat [data-testid="agentic-recall-result"] pre')).every(element => {
+                assert.ok(await evaluate(`Array.from(document.querySelectorAll('#chat .engram-recall-decision, #chat .engram-recall-list')).every(element => {
                     const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.left >= -1 && rect.right <= innerWidth + 1;
                 })`), '决策展示在桌面和手机上均应完整显示');
                 assert.ok(await evaluate(`(() => {
@@ -1118,7 +1140,7 @@ try {
                 })()`), '召回回执应在消息内容区靠左排列');
                 assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-status')).textAlign`), 'left');
                 assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision summary')).textAlign`), 'left');
-                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision pre')).textAlign`), 'left', '决策原文仍应便于阅读');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-list')).textAlign`), 'left', '单行列表仍应便于阅读');
                 if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
                     mkdirSync(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), { recursive: true });
                     const screenshot = await call('Page.captureScreenshot', { format: 'png' });
@@ -1130,7 +1152,7 @@ try {
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录1', '修改显示规则后应重新应用');
                     await evaluate(`window.__decisionFormatterThrows = true`);
                     await fireDecisionEvent('settings_updated');
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`), '显示接口失败时仍应保留原文');
+                    assert.equal((await readMain())[0].id, 'receipt-event', '显示接口失败时仍保留实际行列表');
                     await evaluate(`window.__decisionFormatterThrows = false`);
                     await fireDecisionEvent('settings_updated');
                     assert.equal(await evaluate('window.__decisionCalls'), 1, '重新应用显示正则不应再次请求模型');
@@ -1279,7 +1301,7 @@ try {
                     assert.equal(await evaluate('window.__decisionCalls'), 0, '没有本地副本时从聊天恢复不能重新调用模型');
                     assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 已应用 · 1 条事件');
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] summary').textContent`), '回忆录');
-                    assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"] pre').textContent.includes('receipt-event')`));
+                    assert.equal((await readMain())[0].id, 'receipt-event');
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].mes`), '请回忆钟楼里的约定');
                     await evaluate(`window.__originalReceiptChatId = window.SillyTavern.getContext().chatId;
                         window.SillyTavern.getContext().chatId += '-other'`);

@@ -37,6 +37,18 @@ interface DisplayRecord extends Omit<StoredRecallDecisionReceipt, 'id'> {
     regexFormatter?: typeof formatAsTavernRegexedString;
 }
 
+interface RecallDisplayRow {
+    id: string;
+    summary: string;
+    reason: string;
+    score?: number;
+}
+
+interface RecallDisplayView {
+    text: string;
+    recalls?: RecallDisplayRow[];
+}
+
 const MAX_RECEIPTS = 100;
 export const RECALL_RECEIPT_EXTRA_KEY = 'engram_recall_receipt';
 
@@ -474,14 +486,75 @@ export class RecallDecisionDisplay {
     }
 
     /** 沿用现有显示正则和折叠排版，展示最终召回列表。 */
-    private decisionContent(decision: string, index: number, depth: number): HTMLElement {
-        const native = this.nativeContent(decision, index, depth);
+    private decisionContent(view: RecallDisplayView, index: number, depth: number): HTMLElement {
+        const native = this.nativeContent(view.text, index, depth);
+        if (view.recalls !== undefined) {
+            const nativeFold = native?.querySelector('details');
+            const fold = nativeFold || document.createElement('details');
+            const summary = [...fold.children].find(child => child.tagName === 'SUMMARY') || document.createElement('summary');
+            if (!summary.textContent?.trim()) {summary.textContent = '回忆录';}
+            const list = document.createElement('ol');
+            list.className = 'engram-recall-list';
+            for (const [index, recall] of view.recalls.entries()) {
+                const row = document.createElement('li');
+                row.className = 'engram-recall-item';
+                row.dataset.recallId = recall.id;
+                row.title = [recall.id, recall.summary, recall.reason,
+                    recall.score !== undefined ? `最终分数：${recall.score}` : ''].filter(Boolean).join('\n');
+                const number = document.createElement('span');
+                number.className = 'engram-recall-number';
+                number.textContent = String(index + 1);
+                number.setAttribute('aria-hidden', 'true');
+                const text = document.createElement('span');
+                text.className = 'engram-recall-text';
+                const overview = document.createElement('span');
+                overview.className = 'engram-recall-summary';
+                overview.textContent = recall.summary || recall.reason || recall.id;
+                text.append(overview);
+                if (recall.summary && recall.reason) {
+                    const reason = document.createElement('span');
+                    reason.className = 'engram-recall-reason';
+                    reason.textContent = ` · ${recall.reason}`;
+                    text.append(reason);
+                }
+                row.append(number, text);
+                if (recall.score !== undefined) {
+                    row.dataset.recallScore = String(recall.score);
+                    const score = document.createElement('span');
+                    score.className = 'engram-recall-score';
+                    score.textContent = recall.score.toFixed(3);
+                    score.title = `最终分数：${recall.score}`;
+                    row.append(score);
+                }
+                list.append(row);
+            }
+            if (view.recalls.length) {
+                fold.replaceChildren(summary, list);
+            } else {
+                const empty = document.createElement('p');
+                empty.className = 'engram-recall-empty';
+                empty.textContent = '未召回相关事件';
+                fold.replaceChildren(summary, empty);
+            }
+            if (native && nativeFold) {
+                // 保留用户折叠框及外层样式，清除旁边可能重复输出的 JSON 和额外区域。
+                let kept: Element = fold;
+                while (kept.parentElement && native.contains(kept.parentElement)) {
+                    const parent = kept.parentElement;
+                    parent.replaceChildren(kept);
+                    kept = parent;
+                    if (parent === native) {break;}
+                }
+                return native;
+            }
+            return fold;
+        }
         if (native?.querySelector('details')) {return native;}
         const fold = document.createElement('details');
         const summary = document.createElement('summary');
         summary.textContent = '回忆录';
         const pre = document.createElement('pre');
-        pre.textContent = decision;
+        pre.textContent = view.text;
         fold.append(summary, native || pre);
         return fold;
     }
@@ -567,19 +640,9 @@ export class RecallDecisionDisplay {
             receipt.append(heading);
             if (record.appliedDecision !== undefined) {
                 const view = recallDecisionView(record.appliedDecision);
-                const displayed = this.decisionContent(view.text, index, context.chat.length - index - 1);
+                const displayed = this.decisionContent(view, index, context.chat.length - index - 1);
                 displayed.dataset.testid = 'agentic-recall-result';
                 receipt.append(displayed);
-                if (view.fullSummaries.length) {
-                    const full = document.createElement('details');
-                    full.dataset.testid = 'agentic-recall-full';
-                    const summary = document.createElement('summary');
-                    summary.textContent = '完整摘要';
-                    const pre = document.createElement('pre');
-                    pre.textContent = view.fullSummaries.join('\n\n');
-                    full.append(summary, pre);
-                    receipt.append(full);
-                }
             } else if (record.status !== 'not_applied') {
                 const notice = document.createElement('div');
                 notice.className = 'engram-recall-source';
@@ -596,18 +659,17 @@ export class RecallDecisionDisplay {
     }
 }
 
-function recallDecisionView(decision: string): { text: string; fullSummaries: string[] } {
+function recallDecisionView(decision: string): RecallDisplayView {
     const tagged = decision.trim().match(/^<recall_decision\b[^>]*>([\s\S]*?)<\/recall_decision>$/i);
     try {
         const parsed = JSON.parse(tagged ? tagged[1] : decision);
-        const fullSummaries: string[] = [];
         if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.recalls)) {
             parsed.recalls = parsed.recalls.map((recall: any) => {
                 if (!recall || typeof recall !== 'object' || Array.isArray(recall)) {return recall;}
                 const { title, ...displayed } = recall;
                 const summary: string = typeof recall.summary === 'string' ? recall.summary : '';
                 const firstLine = summary.split(/\r?\n/).find(line => line.trim())?.trim() || '';
-                // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，保留完整原文供按需查看。
+                // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，只生成短概述。
                 const legacyTitle = /:\s*$/.test(firstLine) && /[\r\n]/.test(summary)
                     ? firstLine.replace(/:\s*$/, '').replace(/\s+\([^()]*\)\s*$/, '')
                     : firstLine.replace(/^\([^()]*\)\s*/, '');
@@ -617,18 +679,22 @@ function recallDecisionView(decision: string): { text: string; fullSummaries: st
                 if (typeof recall.reason === 'string') {
                     displayed.reason = truncateRecallText(recall.reason.replace(/\s+/g, ' ').trim(), 100);
                 }
-                if (summary && summary !== brief) {
-                    fullSummaries.push(`${brief || recall.id || '事件'}\n${summary}`);
-                }
                 return displayed;
             });
         }
+        const recalls = Array.isArray(parsed?.recalls) && parsed.recalls.every((recall: any) =>
+            recall && typeof recall === 'object' && !Array.isArray(recall) && typeof recall.id === 'string')
+            ? parsed.recalls.map((recall: any): RecallDisplayRow => ({ id: recall.id,
+                summary: typeof recall.summary === 'string' ? recall.summary : '',
+                reason: typeof recall.reason === 'string' ? recall.reason : '',
+                ...(typeof recall.score === 'number' && Number.isFinite(recall.score) ? { score: recall.score } : {}) }))
+            : undefined;
         // 只缩短展示内容，实际回执、模型原文和注入摘要保持原样。
-        return { text: `<recall_decision>\n${JSON.stringify(parsed)}\n</recall_decision>`, fullSummaries };
+        return { text: `<recall_decision>\n${JSON.stringify(parsed)}\n</recall_decision>`, recalls };
     } catch {
         // 无法解析时保留已保存的结果文本。
     }
-    return { text: /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>`, fullSummaries: [] };
+    return { text: /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>` };
 }
 
 function receiptKey(chatId: string, index: number, signature: string): string {
