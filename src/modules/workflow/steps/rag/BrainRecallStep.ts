@@ -97,13 +97,16 @@ export class BrainRecallStep implements IStep {
                     // 类脑加成逻辑：finalScore (0-1) 作为权重系数
                     // 基础保留 80% 的原始分，类脑强度贡献最高 40% 的额外增益 (总计 1.2x)
                     // 这样即使类脑分是 0.5 (中性)，最终得分也接近原始分 (0.8 + 0.4*0.5 = 1.0)
-                    const originalScore = original.hybridScore ?? (original.embeddingScore || 0);
+                    const originalScore = typeof original.hybridScore === 'number' && Number.isFinite(original.hybridScore)
+                        ? original.hybridScore : Math.max(0, ...[original.embeddingScore, original.keywordScore]
+                            .filter((score): score is number => typeof score === 'number' && Number.isFinite(score)));
                     const brainBoost = 0.8 + (0.4 * slot.finalScore);
                     
                     return {
                         ...original,
                         _brainIntensity: slot.finalScore,
-                        hybridScore: Math.min(0.99, originalScore * brainBoost) // 保留原始强度用于可能的调试
+                        // 排序分不是概率，保留乘系数结果，避免不同高分被截成同分。
+                        hybridScore: originalScore * brainBoost
                     };
                 })];
 

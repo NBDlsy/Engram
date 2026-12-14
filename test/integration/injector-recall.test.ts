@@ -73,7 +73,7 @@ it.each([0, 2])('纯关键词召回无需模型决策也保存实际回执（事
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
         decision: '', status: 'applied', events: count,
         appliedDecision: JSON.stringify({ recalls: nodes.map(node => ({ id: node.id, summary: node.summary,
-            score: 0.8, reason: '本轮关键词匹配' })) }),
+            score: 0.8, scoreDetails: { keywordScore: 0.8 }, reason: '本轮关键词匹配' })) }),
     }));
     expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
     expect(context.chat[0].mes).toBe('Alice');
@@ -103,9 +103,12 @@ it('实际回执保留节点摘要与顺序，按最终混合分数展示并保�
     expect(receipt.decision).toBe(decision);
     expect(receipt.events).toBe(3);
     expect(JSON.parse(receipt.appliedDecision!).recalls).toEqual([
-        { id: 'first', summary: nodes[0].summary, score: 0.9, reason: '关键词匹配：城门约定' },
-        { id: 'second', summary: nodes[1].summary, score: 0.75, reason: '关键词匹配：山谷' },
-        { id: 'third', summary: nodes[2].summary, score: 0.6, reason: '关键词匹配：Bob' },
+        { id: 'first', summary: nodes[0].summary, score: 0.9,
+            scoreDetails: { keywordScore: 0.8, embeddingScore: 0.2 }, reason: '关键词匹配：城门约定' },
+        { id: 'second', summary: nodes[1].summary, score: 0.75,
+            scoreDetails: { keywordScore: 0.7, embeddingScore: 0.95 }, reason: '关键词匹配：山谷' },
+        { id: 'third', summary: nodes[2].summary, score: 0.6,
+            scoreDetails: { keywordScore: 0.6, embeddingScore: 0.3 }, reason: '关键词匹配：Bob' },
     ]);
     expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
     expect(context.chat[0].mes).toBe('Alice');
@@ -125,7 +128,8 @@ it('简短事件标题取自实际节点，回执仍保存完整摘要和最终�
     expect(display).toHaveBeenCalledTimes(1);
     const receipt = display.mock.calls[0][2];
     expect(JSON.parse(receipt.appliedDecision!).recalls).toEqual([{ id: 'titled-event', summary,
-        title: '城门约定兑现', score: 0.7, reason: '本轮关键词匹配：城门约定' }]);
+        title: '城门约定兑现', score: 0.7, scoreDetails: { keywordScore: 0.8, embeddingScore: 0.9 },
+        reason: '本轮关键词匹配：城门约定' }]);
     expect(receipt.events).toBe(1);
     expect(nodes[0].summary).toBe(summary);
     expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
@@ -147,6 +151,40 @@ it('实际事件主题为空白、非字符串或缺失时，回执不从候选�
         id: node.id, summary: node.summary, score: 0.8, reason: '本轮关键词匹配',
     })));
     expect(context.chat[0].mes).toBe('Alice');
+});
+
+it('同人物关键词事件分别保存真实摘要、基础分和类脑后的完整排序分', async () => {
+    const nodes = [
+        { id: 'hug', summary: '念念在门口主动拥抱方修。', structured_kv: { event: '拥抱' } },
+        { id: 'promise', summary: '方修承诺明天陪念念去医院复查。', structured_kv: { event: '承诺' } },
+    ];
+    const keywordScore = 0.5060494315050614;
+    const hybridScore = keywordScore * 1.05;
+    vi.mocked(retriever.search).mockResolvedValue({ nodes, entries: [], candidates: nodes.map(node => ({
+        id: node.id, keywordScore, hybridScore, _brainIntensity: 0.625,
+        reason: '最近背景：人物 方修、念念',
+    })) } as any);
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(JSON.parse(display.mock.calls[0][2].appliedDecision!).recalls).toEqual(nodes.map(node => ({
+        id: node.id, title: node.structured_kv.event, summary: node.summary, score: hybridScore,
+        scoreDetails: { keywordScore, brainIntensity: 0.625 }, reason: '最近背景：人物 方修、念念',
+    })));
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledWith(nodes, [], expect.any(Function));
+});
+
+it('回执只保存有效评分，零分仍保留，不将无效分数写成 null', async () => {
+    const nodes = [{ id: 'invalid', summary: '无有效评分' }, { id: 'zero', summary: '有效零分' }];
+    vi.mocked(retriever.search).mockResolvedValue({ nodes, entries: [], candidates: [
+        { id: 'invalid', keywordScore: NaN, embeddingScore: Infinity, hybridScore: NaN, _brainIntensity: NaN },
+        { id: 'zero', keywordScore: 0, hybridScore: 0, _brainIntensity: 0 },
+    ] } as any);
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(JSON.parse(display.mock.calls[0][2].appliedDecision!).recalls).toEqual([
+        { id: 'invalid', summary: nodes[0].summary, reason: '' },
+        { id: 'zero', summary: nodes[1].summary, score: 0, scoreDetails: { keywordScore: 0, brainIntensity: 0 }, reason: '' },
+    ]);
 });
 
 it.each(['disabled', 'query', 'failure'])('普通召回没有 Agentic 原文也生成回执（预处理=%s）', async mode => {
@@ -686,7 +724,7 @@ it('复查更新增强词后再次关键词召回，保存第二次命中的最�
     expect(display).toHaveBeenCalledTimes(1);
     expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
         status: 'fallback', events: 1, detail: expect.stringContaining('复查'),
-        appliedDecision: '{"recalls":[{"id":"new-keyword-event","summary":"城门承诺","score":0.8,"reason":"复查增强词匹配"}]}',
+        appliedDecision: '{"recalls":[{"id":"new-keyword-event","summary":"城门承诺","score":0.8,"scoreDetails":{"keywordScore":0.8},"reason":"复查增强词匹配"}]}',
     }));
 });
 

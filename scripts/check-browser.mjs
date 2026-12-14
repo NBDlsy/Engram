@@ -335,6 +335,8 @@ try {
         { name: '聊天召回决策展示、空决策及旧请求隔离', query: '?decision-display=1', decisionDisplay: true },
         { name: '纯关键词回执命中、零命中及刷新恢复', query: '?decision-display=1&decision-native=1&receipt-history=1&keyword-receipt=1', decisionDisplay: true, keywordReceipt: true },
         { name: '窄屏纯关键词回执命中、零命中及刷新恢复', query: '?decision-display=1&decision-native=1&receipt-history=1&keyword-receipt=1', decisionDisplay: true, keywordReceipt: true, mobile: true },
+        { name: '纯关键词同人物事件展示不同正文及旧回执恢复', query: '?decision-display=1&decision-native=1&receipt-history=1&keyword-receipt=1', decisionDisplay: true, keywordReceipt: true, keywordContent: true },
+        { name: '窄屏纯关键词同人物事件展示不同正文及旧回执恢复', query: '?decision-display=1&decision-native=1&receipt-history=1&keyword-receipt=1', decisionDisplay: true, keywordReceipt: true, keywordContent: true, mobile: true },
         { name: '关键词零命中复查Agentic及有界结束', query: '?decision-display=1', decisionDisplay: true, keywordRetry: true },
         { name: '窄屏关键词零命中复查Agentic及有界结束', query: '?decision-display=1', decisionDisplay: true, keywordRetry: true, mobile: true },
         { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
@@ -650,6 +652,8 @@ try {
                                 timestamp: index + 2, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5 });
                         }` : ''}
                         ${scenario.compactReceipt ? `${JSON.stringify(compactEntries)}.forEach(event => tx.objectStore('events').put(event));` : ''}
+                        ${scenario.keywordContent ? `${JSON.stringify(compactEntries)}.forEach(event => tx.objectStore('events').put({ ...event,
+                            structured_kv: { ...event.structured_kv, role: ['Alice'], location: ['钟楼'] } }));` : ''}
                         ${scenario.brainState ? `tx.objectStore('entities').put({ id: 'brain-entity', name: 'Alice', type: 'char', aliases: [],
                             profile: { identity: 'A 的人物' }, description: 'Alice 的设定', is_archived: false, last_updated_at: 1 });` : ''}
                         ${scenario.freshBuiltin ? `for (let index = 0; index < 40; index++) {
@@ -693,8 +697,8 @@ try {
                     const actual = await evaluate(`JSON.parse(window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`);
                     assert.deepEqual(displayed.map(item => ({ id: item.id, score: item.score })),
                         actual.map(item => ({ id: item.id, score: item.score })), '总结展示保持实际 ID、最终分数和顺序');
-                    assert.ok(displayed.every(item => Array.from(item.summary || '').length <= 63
-                        && Array.from(item.reason || '').length <= 103), '主回忆录摘要和理由均保持简短');
+                    assert.ok(displayed.every(item => Array.from(item.summary || '').length <= 203
+                        && Array.from(item.reason || '').length <= 203), '主回忆录标题、正文及理由保持有界长度');
                     const nodes = await evaluate(`new Promise((resolve, reject) => {
                         const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
                         request.onerror = () => reject(request.error);
@@ -811,6 +815,68 @@ try {
                     console.log(`PASS ${scenario.name}`);
                     continue;
                 }
+                if (scenario.keywordContent) {
+                    // 此场景只验证展示，显式关闭长摘要的 Token 淘汰，保证九条候选均入选。
+                    await evaluate(`window.SillyTavern.getContext().extensionSettings.engram.apiSettings.recallConfig.selection =
+                        { eventLimit: 12, maxTokens: 0, minScore: 0 }`);
+                    await makeQuestion('Alice 在钟楼发生了什么？', '');
+                    await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
+                    const applied = await assertAppliedPayload();
+                    assert.equal(applied.length, 9, '同人物命中的九条实际事件完整显示');
+                    assert.ok(applied.every(item => Number.isFinite(item.scoreDetails?.keywordScore)), '真实本地基础分随回执保存');
+                    assert.ok(await evaluate(`Array.from(document.querySelectorAll('.engram-recall-score')).every(item =>
+                        item.title.includes('关键词基础分：') && item.title.includes('最终分数：'))`), '分数提示区分基础分和最终排序分');
+                    const assertKeywordContent = async () => {
+                        const main = await readMain();
+                        for (const [index, event] of compactEntries.entries()) {
+                            const row = main.find(item => item.id === event.id);
+                            assert.equal(row.summary, event.structured_kv.event, '保留每条事件的短标题');
+                            assert.ok(row.reason.includes('长正文哨兵 ' + index), '标题后必须显示该事件的实际正文');
+                            assert.equal(row.reason.includes('Burnin'), false, '正文跳过旧摘要的标题和因果元数据行');
+                            assert.equal(row.reason.includes('人物 Alice'), false, '人物命中依据不能代替事件正文');
+                        }
+                        assert.equal(new Set(main.map(item => item.reason)).size, 9, '共享人物与地点的事件仍显示不同内容');
+                        assert.ok(await evaluate(`Array.from(document.querySelectorAll('.engram-recall-item')).every(item =>
+                            item.title.includes('匹配依据：') && item.title.includes('人物 Alice'))`), '原始人物匹配依据单独保留在提示中');
+                        await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] summary').click()`);
+                        assert.ok(await evaluate(`(() => {
+                            const list = document.querySelector('.engram-recall-list');
+                            const rows = Array.from(list.querySelectorAll('.engram-recall-text'));
+                            return list.getBoundingClientRect().height <= 181 && rows.every(row => {
+                                const rect = row.getBoundingClientRect(), style = getComputedStyle(row);
+                                return rect.height <= 2 * parseFloat(style.lineHeight) + 1 && style.webkitLineClamp === '2'
+                                    && rect.left >= -1 && rect.right <= innerWidth + 1;
+                            }) && rows.some(row => row.scrollHeight > row.clientHeight + 1);
+                        })()`), '实际事件正文在两行和180px列表内显示，超长内容省略且窄屏不越界');
+                    };
+                    await assertKeywordContent();
+                    await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 9`);
+                    await evaluate(`(() => {
+                        const context = window.SillyTavern.getContext(), chat = structuredClone(window.__savedReceiptChat);
+                        const receipt = chat[0].extra.engram_recall_receipt.receipt, parsed = JSON.parse(receipt.appliedDecision);
+                        parsed.recalls.forEach(item => { delete item.title; delete item.scoreDetails; });
+                        receipt.appliedDecision = JSON.stringify(parsed);
+                        sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
+                            JSON.stringify({ chatId: context.chatId, chat, enabled: true }));
+                        window.__beforeKeywordContentReload = true;
+                    })()`);
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeKeywordContentReload !== true
+                        && document.querySelectorAll('.engram-recall-item').length === 9`);
+                    const restored = await assertAppliedPayload();
+                    assert.deepEqual(restored.map(item => item.summary), applied.map(item => item.summary), '旧回执恢复不改写实际摘要');
+                    assert.ok(restored.every(item => item.scoreDetails === undefined), '旧回执不补造评分明细');
+                    const main = await readMain();
+                    for (const [index, event] of compactEntries.entries()) {
+                        const row = main.find(item => item.id === event.id);
+                        assert.equal(row.summary, '旧版简述 ' + index, '无结构化标题的旧回执恢复原有短标题');
+                        assert.ok(row.reason.includes('长正文哨兵 ' + index), '旧回执也显示各自保存的正文');
+                    }
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '纯关键词内容展示和恢复不调用模型');
+                    assert.deepEqual(await evaluate('window.__errors'), []);
+                    console.log(`PASS ${scenario.name}`);
+                    continue;
+                }
                 if (scenario.keywordReceipt) {
                     const readList = readMain;
                     await makeQuestion('Alice 在钟楼里的旧约定', '');
@@ -819,6 +885,7 @@ try {
                     assert.deepEqual((await readList()).map(item => item.id), ['receipt-event'], '关键词回执只显示实际命中事件');
                     const applied = await assertAppliedPayload();
                     assert.equal(applied[0].summary, receiptSummary, '关键词回执包含完整摘要正文');
+                    assert.ok((await readList())[0].reason.includes('钟楼里的旧约定'), '关键词短标题后显示实际事件正文');
                     assert.ok(await evaluate(`window.__registeredMacros.get('engramSummaries')().includes('钟楼里的旧约定')`), '面板列表对应实际注入的记忆');
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`), '', '关键词回执不伪造模型原文');
                     await assertFinalOnly();

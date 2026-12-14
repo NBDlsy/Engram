@@ -40,8 +40,16 @@ interface DisplayRecord extends Omit<StoredRecallDecisionReceipt, 'id'> {
 interface RecallDisplayRow {
     id: string;
     summary: string;
+    summaryDetail: string;
     reason: string;
+    matchReason: string;
     score?: number;
+    scoreDetails?: {
+        keywordScore?: number;
+        embeddingScore?: number;
+        rerankScore?: number;
+        brainIntensity?: number;
+    };
 }
 
 interface RecallDisplayView {
@@ -499,8 +507,9 @@ export class RecallDecisionDisplay {
                 const row = document.createElement('li');
                 row.className = 'engram-recall-item';
                 row.dataset.recallId = recall.id;
-                row.title = [recall.id, recall.summary, recall.reason,
-                    recall.score !== undefined ? `最终分数：${recall.score}` : ''].filter(Boolean).join('\n');
+                row.title = [recall.id, recall.summaryDetail || recall.summary,
+                    recall.matchReason ? `匹配依据：${recall.matchReason}` : '',
+                    recallScoreTooltip(recall)].filter(Boolean).join('\n');
                 const number = document.createElement('span');
                 number.className = 'engram-recall-number';
                 number.textContent = String(index + 1);
@@ -523,7 +532,7 @@ export class RecallDecisionDisplay {
                     const score = document.createElement('span');
                     score.className = 'engram-recall-score';
                     score.textContent = recall.score.toFixed(3);
-                    score.title = `最终分数：${recall.score}`;
+                    score.title = recallScoreTooltip(recall);
                     row.prepend(score);
                 }
                 list.append(row);
@@ -639,7 +648,8 @@ export class RecallDecisionDisplay {
             heading.title = record.detail;
             receipt.append(heading);
             if (record.appliedDecision !== undefined) {
-                const view = recallDecisionView(record.appliedDecision);
+                const view = recallDecisionView(record.appliedDecision,
+                    !record.decision.trim() || record.status === 'fallback');
                 const displayed = this.decisionContent(view, index, context.chat.length - index - 1);
                 displayed.dataset.testid = 'agentic-recall-result';
                 receipt.append(displayed);
@@ -659,15 +669,19 @@ export class RecallDecisionDisplay {
     }
 }
 
-function recallDecisionView(decision: string): RecallDisplayView {
+function recallDecisionView(decision: string, localRetrieval: boolean): RecallDisplayView {
     const tagged = decision.trim().match(/^<recall_decision\b[^>]*>([\s\S]*?)<\/recall_decision>$/i);
     try {
         const parsed = JSON.parse(tagged ? tagged[1] : decision);
+        const summaryDetails: string[] = [];
+        const matchReasons: string[] = [];
         if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.recalls)) {
-            parsed.recalls = parsed.recalls.map((recall: any) => {
+            parsed.recalls = parsed.recalls.map((recall: any, index: number) => {
                 if (!recall || typeof recall !== 'object' || Array.isArray(recall)) {return recall;}
                 const { title, ...displayed } = recall;
                 const summary: string = typeof recall.summary === 'string' ? recall.summary : '';
+                summaryDetails[index] = truncateRecallText(summary, 2000);
+                matchReasons[index] = truncateRecallText(typeof recall.reason === 'string' ? recall.reason : '', 1000);
                 const firstLine = summary.split(/\r?\n/).find(line => line.trim())?.trim() || '';
                 // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，只生成短概述。
                 const legacyTitle = /:\s*$/.test(firstLine) && /[\r\n]/.test(summary)
@@ -679,14 +693,32 @@ function recallDecisionView(decision: string): RecallDisplayView {
                 if (typeof recall.reason === 'string') {
                     displayed.reason = truncateRecallText(recall.reason.replace(/\s+/g, ' ').trim(), 100);
                 }
+                if ((localRetrieval || Number.isFinite(recall.scoreDetails?.keywordScore)) && summary.trim()) {
+                    const hasHeading = /[:：]\s*$/.test(firstLine) && /[\r\n]/.test(summary);
+                    const body = (hasHeading ? summary.trim().slice(firstLine.length) : summary)
+                        .replace(/^\([^()]*\)\s*/, '').replace(/\s+/g, ' ').trim();
+                    if ((typeof title === 'string' && title.trim()) || hasHeading) {
+                        // 本地匹配依据只能说明命中词；两行正文应展示实际事件经过。
+                        displayed.reason = truncateRecallText(body, 200);
+                    } else {
+                        displayed.summary = truncateRecallText(body, 200);
+                        displayed.reason = '';
+                    }
+                }
                 return displayed;
             });
         }
         const recalls = Array.isArray(parsed?.recalls) && parsed.recalls.every((recall: any) =>
             recall && typeof recall === 'object' && !Array.isArray(recall) && typeof recall.id === 'string')
-            ? parsed.recalls.map((recall: any): RecallDisplayRow => ({ id: recall.id,
+            ? parsed.recalls.map((recall: any, index: number): RecallDisplayRow => ({ id: recall.id,
                 summary: typeof recall.summary === 'string' ? recall.summary : '',
+                summaryDetail: summaryDetails[index] || '',
                 reason: typeof recall.reason === 'string' ? recall.reason : '',
+                matchReason: matchReasons[index] || '',
+                ...(recall.scoreDetails && typeof recall.scoreDetails === 'object' && !Array.isArray(recall.scoreDetails)
+                    ? { scoreDetails: Object.fromEntries(['keywordScore', 'embeddingScore', 'rerankScore', 'brainIntensity']
+                        .filter(key => typeof recall.scoreDetails[key] === 'number' && Number.isFinite(recall.scoreDetails[key]))
+                        .map(key => [key, recall.scoreDetails[key]])) } : {}),
                 ...(typeof recall.score === 'number' && Number.isFinite(recall.score) ? { score: recall.score } : {}) }))
             : undefined;
         // 只缩短展示内容，实际回执、模型原文和注入摘要保持原样。
@@ -695,6 +727,18 @@ function recallDecisionView(decision: string): RecallDisplayView {
         // 无法解析时保留已保存的结果文本。
     }
     return { text: /<recall_decision\b/i.test(decision) ? decision : `<recall_decision>\n${decision}\n</recall_decision>` };
+}
+
+function recallScoreTooltip(recall: RecallDisplayRow): string {
+    if (recall.score === undefined) {return '';}
+    const labels = { keywordScore: '关键词基础分', embeddingScore: '向量基础分',
+        rerankScore: '重排分', brainIntensity: '类脑强度' } as const;
+    const details = Object.entries(labels).flatMap(([key, label]) => {
+        const value = recall.scoreDetails?.[key as keyof typeof labels];
+        return value !== undefined ? [`${label}：${value}`] : [];
+    });
+    return [`最终分数：${recall.score}`, ...details,
+        ...(details.length ? ['最终分数用于排序，不是概率；相同匹配依据可以同分。'] : [])].join('\n');
 }
 
 function receiptKey(chatId: string, index: number, signature: string): string {

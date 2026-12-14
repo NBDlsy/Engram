@@ -161,6 +161,54 @@ describe('Agentic 关键词兜底', () => {
 });
 
 describe('类脑共存、保护记录与预算开关', () => {
+    it('相同类脑强度不会把不同高分截成同分，最终预算仍优先高分事件', async () => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        config.selection = { eventLimit: 1, minScore: 0, maxTokens: 0 };
+        const weaker = eventNode('weaker', 'Alice', 999);
+        const stronger = eventNode('stronger', 'Alice', 1);
+        await getDbForChat(chatId).events.bulkPut([weaker, stronger]);
+        const process = brainRecallCache.process.bind(brainRecallCache);
+        vi.spyOn(brainRecallCache, 'process').mockImplementation(candidates =>
+            process(candidates).map(slot => ({ ...slot, finalScore: 0.9 })));
+        const context = job({ query: 'Alice' }, { recallConfig: config, candidates: [
+            { id: weaker.id, node: weaker, summary: weaker.summary, keywordScore: 0.9, hybridScore: 0.9 },
+            { id: stronger.id, node: stronger, summary: stronger.summary, keywordScore: 0.96, hybridScore: 0.96 },
+        ] });
+        await new BrainRecallStep().execute(context);
+        expect(context.data!.candidates.find((candidate: any) => candidate.id === weaker.id).hybridScore).toBeCloseTo(1.044);
+        expect(context.data!.candidates.find((candidate: any) => candidate.id === stronger.id).hybridScore).toBeCloseTo(1.1136);
+        await new SelectRecallStep().execute(context);
+        expect(context.data!.candidates.map((candidate: any) => candidate.id)).toEqual([stronger.id]);
+    });
+
+    it.each([
+        { keywordScore: 0.8, expected: 0.8 },
+        { keywordScore: 0.8, embeddingScore: 0.4, expected: 0.8 },
+        { keywordScore: 0.6, embeddingScore: 0.9, expected: 0.9 },
+        { keywordScore: 0.8, hybridScore: NaN, expected: 0.8 },
+    ])('缺少有效最终分时使用较高的关键词或向量基础分：%j', async ({ expected, ...scores }) => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        const node = eventNode('base-score');
+        await getDbForChat(chatId).events.put(node);
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: [{ id: node.id, node, summary: node.summary, ...scores }] });
+        await new BrainRecallStep().execute(context);
+        const candidate = context.data!.candidates[0];
+        expect(candidate.hybridScore).toBeCloseTo(expected * (0.8 + 0.4 * candidate._brainIntensity));
+        expect(candidate.hybridScore).toBeGreaterThan(0);
+    });
+
+    it.each([0, 0.1])('已有最终分为 %s 时保持原有类脑乘系数语义', async score => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
+        const node = eventNode('existing-score');
+        await getDbForChat(chatId).events.put(node);
+        const context = job({ query: 'Alice' }, { recallConfig: config,
+            candidates: [{ id: node.id, node, summary: node.summary, keywordScore: 0.8, hybridScore: score }] });
+        await new BrainRecallStep().execute(context);
+        const candidate = context.data!.candidates[0];
+        expect(candidate.hybridScore).toBeCloseTo(score * (0.8 + 0.4 * candidate._brainIntensity));
+    });
+
     it.each(['agentic', 'keyword'] as const)('首次只命中实体后的 %s 复查仍选出事件，但不重复更新类脑', async mode => {
         config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true };
         config.selection = { minScore: 0, maxTokens: 0 };
