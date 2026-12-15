@@ -3,6 +3,9 @@ import { WorkflowEngine } from '@/modules/workflow/core/WorkflowEngine';
 import { createSummaryWorkflow } from '@/modules/workflow/definitions/SummaryWorkflow';
 import { getDbForChat } from '@/data/db';
 import { useMemoryStore } from '@/state/memoryStore';
+import { RecallDecisionDisplay, RECALL_RECEIPT_EXTRA_KEY } from '@/ui/services/RecallDecisionDisplay';
+import { PersistentLogStore } from '@/core/logger/PersistentLogStore';
+import type { StoredRecallDecisionReceipt } from '@/ui/services/RecallDecisionDisplay';
 
 // Mock TavernHelper
 const mockGenerate = vi.fn();
@@ -106,5 +109,50 @@ describe('Memory Lifecycle Integration', () => {
             input: { range },
             config: { previewEnabled: false }
         })).rejects.toThrow();
+    });
+
+    it('真实总结工作流保存并自动隐藏后，已有及后续召回回执仍保留', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const tavern = window.SillyTavern.getContext() as any;
+        tavern.chat = [
+            { name: 'User', is_user: true, mes: '记住钟楼的约定' },
+            { name: 'Assistant', is_user: false, mes: '我会在钟楼等你' },
+            { name: 'User', is_user: true, mes: '后来还发生了什么' },
+        ];
+        tavern.saveChatConditional = vi.fn(async () => {});
+        const persistence = new PersistentLogStore<StoredRecallDecisionReceipt>('receipt', 100);
+        const display = new RecallDecisionDisplay(persistence);
+        const oldTrigger = window.TavernHelper!.triggerSlash;
+        try {
+            for (const index of [0, 2]) {
+                display.record(chatId, tavern.chat[index], { decision: '', status: 'applied', events: 1,
+                    appliedDecision: JSON.stringify({ recalls: [{ id: 'old-' + index, summary: '原有召回内容 ' + index }] }),
+                    detail: '已有关键词回执' });
+            }
+            await persistence.flush();
+            const saved = [0, 2].map(index => structuredClone(tavern.chat[index].extra[RECALL_RECEIPT_EXTRA_KEY]));
+            window.TavernHelper!.triggerSlash = vi.fn(command => {
+                expect(command).toBe('/hide 0-1');
+                tavern.chat[0].is_system = true;
+                tavern.chat[1].is_system = true;
+                display.render();
+            });
+            mockGenerate.mockResolvedValue(JSON.stringify({ events: [{ summary: '双方约定在钟楼见面',
+                meta: { event: '钟楼约定' } }] }));
+            const result = await WorkflowEngine.run(createSummaryWorkflow(), {
+                input: { range: [1, 2] }, config: { previewEnabled: false, autoHide: true },
+            });
+            await persistence.flush();
+            expect(result.metadata.stepsExecuted).toContain('SaveEvent');
+            expect(window.TavernHelper!.triggerSlash).toHaveBeenCalledTimes(1);
+            expect(mockGenerate).toHaveBeenCalledTimes(1);
+            expect((display as any).records.size).toBe(2);
+            expect([0, 2].map(index => tavern.chat[index].extra[RECALL_RECEIPT_EXTRA_KEY])).toEqual(saved);
+            expect((await getDbForChat(chatId).events.toArray())[0].summary).toContain('双方约定在钟楼见面');
+        } finally {
+            window.TavernHelper!.triggerSlash = oldTrigger;
+            vi.clearAllTimers();
+            vi.useRealTimers();
+        }
     });
 });

@@ -69,7 +69,8 @@ interface ReceiptMetadata {
 /** 回执随消息 extra 保存到酒馆，本地库作为兼容副本；恢复时校验消息及前文。 */
 export class RecallDecisionDisplay {
     private records = new Map<string, DisplayRecord>();
-    private pending?: { chatId: string; text: string; receipt: RecallDecisionReceipt; expires: number };
+    private pending?: { chatId: string; text: string; messageIndex: number; signature: string;
+        receipt: RecallDecisionReceipt; expires: number };
     private initialized = false;
     private nextId = 0;
     private lastTimestamp = 0;
@@ -80,6 +81,7 @@ export class RecallDecisionDisplay {
     private invalidatedKeys = new Set<string>();
     private restoring = true;
     private signatures?: { chatId: string; inputs: string[]; hashes: string[] };
+    private legacySignatures?: { chatId: string; inputs: string[]; hashes: string[] };
     private chatSaves = new Map<STMessage[], string>();
     private saving?: Promise<void>;
 
@@ -283,8 +285,11 @@ export class RecallDecisionDisplay {
 
     recordPending(chatId: string, text: string, receipt: RecallDecisionReceipt): void {
         if (!this.isEnabled()) {this.pending = undefined; return;}
-        if (getCurrentChatId() !== chatId) {return;}
-        this.pending = { chatId, text, receipt, expires: Date.now() + 60_000 };
+        const context = getSTContext();
+        if (context?.chatId !== chatId) {return;}
+        this.pending = { chatId, text, messageIndex: context.chat.length,
+            signature: this.messageSignatures(chatId, context.chat).at(-1) || '',
+            receipt, expires: Date.now() + 60_000 };
         this.render();
     }
 
@@ -294,10 +299,13 @@ export class RecallDecisionDisplay {
         const index = chat?.indexOf(message) ?? -1;
         if (chatId && chat && index >= 0) {
             // 重新处理只清除同一版本的消息；编辑和删除由事件处理范围失效。
-            const key = receiptKey(chatId, index, this.messageSignatures(chatId, chat)[index]);
-            if (this.restoring) {this.invalidatedKeys.add(key);}
-            this.records.delete(key);
-            void this.storage.remove(key);
+            const keys = new Set([receiptKey(chatId, index, this.messageSignatures(chatId, chat)[index]),
+                receiptKey(chatId, index, this.messageSignatures(chatId, chat, true)[index])]);
+            for (const key of keys) {
+                if (this.restoring) {this.invalidatedKeys.add(key);}
+                this.records.delete(key);
+                void this.storage.remove(key);
+            }
             this.setMessageReceipt(message, chatId, null);
         }
         this.pending = undefined;
@@ -310,6 +318,7 @@ export class RecallDecisionDisplay {
         this.invalidatedFrom.clear();
         this.invalidatedKeys.clear();
         this.signatures = undefined;
+        this.legacySignatures = undefined;
         this.pending = undefined;
         void this.storage.clear();
         const context = getSTContext();
@@ -340,21 +349,22 @@ export class RecallDecisionDisplay {
         }).finally(() => {this.saving = undefined;});
     }
 
-    private restoreChatReceipts(chatId: string, chat: STMessage[], signatures: string[]): void {
+    private restoreChatReceipts(chatId: string, chat: STMessage[], signatures: string[], legacySignatures: string[]): void {
         const valid: StoredRecallDecisionReceipt[] = [];
         for (const [index, message] of chat.entries()) {
             if (!message.is_user) {continue;}
             const key = receiptKey(chatId, index, signatures[index]);
-            const local = this.records.get(key);
+            const legacyKey = receiptKey(chatId, index, legacySignatures[index]);
+            const local = this.records.get(key) || this.records.get(legacyKey);
             const value = message.extra?.[RECALL_RECEIPT_EXTRA_KEY];
             let saved: StoredRecallDecisionReceipt;
             if (value !== undefined) {
                 const metadata = value as ReceiptMetadata | null;
                 // 其他聊天或未来版本的字段不改写，也不以本地旧记录覆盖。
                 if (metadata?.version !== 1 || metadata.chatId !== chatId) {continue;}
-                if (!isStoredReceipt(metadata.receipt) || metadata.receipt.id !== key
+                if (!isStoredReceipt(metadata.receipt) || (metadata.receipt.id !== key && metadata.receipt.id !== legacyKey)
                     || metadata.receipt.text !== message.mes) {
-                    if (local) {this.records.delete(key); void this.storage.remove(key);}
+                    if (local) {this.records.delete(local.key); void this.storage.remove(local.key);}
                     if (metadata.receipt !== null) {this.setMessageReceipt(message, chatId, null);}
                     continue;
                 }
@@ -362,11 +372,18 @@ export class RecallDecisionDisplay {
             } else {
                 if (!local) {continue;}
                 // 仅迁移当前聊天中通过消息与前文校验的旧浏览器回执。
-                saved = { id: key, chatId, messageIndex: index, signature: local.signature, text: local.text,
+                saved = { id: local.key, chatId, messageIndex: index, signature: local.signature, text: local.text,
                     timestamp: local.timestamp, decision: local.decision, appliedDecision: local.appliedDecision,
                     status: local.status, events: local.events, detail: local.detail };
-                this.setMessageReceipt(message, chatId, saved);
             }
+            const migrate = saved.id !== key;
+            if (migrate) {
+                // 旧签名仍需验证正文与前文；验证通过后迁入不受隐藏标记影响的绑定。
+                this.records.delete(saved.id);
+                void this.storage.remove(saved.id);
+                saved = { ...saved, id: key, signature: signatures[index] };
+            }
+            if (value === undefined || migrate) {this.setMessageReceipt(message, chatId, saved);}
             this.lastTimestamp = Math.max(this.lastTimestamp, saved.timestamp);
             valid.push(saved);
         }
@@ -417,19 +434,22 @@ export class RecallDecisionDisplay {
         }
     }
 
-    private messageSignatures(chatId: string, chat: STMessage[]): string[] {
-        const previous = this.signatures;
+    private messageSignatures(chatId: string, chat: STMessage[], legacy = false): string[] {
+        const previous = legacy ? this.legacySignatures : this.signatures;
         const inputs: string[] = [], hashes: string[] = [];
         let reusable = previous?.chatId === chatId;
         for (const [index, message] of chat.entries()) {
-            const input = JSON.stringify([message.mes, message.is_user, Boolean(message.is_system),
+            // 酒馆自动隐藏会切换 is_system；历史回执只绑定实际正文与身份，隐藏不代表编辑。
+            // 保留原有 false 槽位，使此前未隐藏消息的回执签名保持兼容。
+            const input = JSON.stringify([message.mes, message.is_user, legacy && Boolean(message.is_system),
                 message.name, message.send_date ?? null]);
             inputs.push(input);
             reusable = reusable && previous?.inputs[index] === input;
             hashes.push(reusable ? previous!.hashes[index] : getEventSource('chat', [0, index + 1],
                 JSON.stringify([hashes.at(-1) || '', input])).fingerprint);
         }
-        this.signatures = { chatId, inputs, hashes };
+        if (legacy) {this.legacySignatures = { chatId, inputs, hashes };}
+        else {this.signatures = { chatId, inputs, hashes };}
         return hashes;
     }
 
@@ -590,25 +610,32 @@ export class RecallDecisionDisplay {
         }
         if (!context || !chatId) {this.removeDisplays(); return;}
         const signatures = this.messageSignatures(chatId, context.chat);
+        const legacySignatures = this.messageSignatures(chatId, context.chat, true);
         // 也校验没有触发编辑事件的内容变化；尚未载入的楼层不提前清理。
         for (const [key, record] of this.records) {
             const message = context.chat[record.messageIndex];
             if (record.chatId === chatId && message
                 && (!message.is_user || record.text !== message.mes
-                    || key !== receiptKey(chatId, record.messageIndex, signatures[record.messageIndex]))) {
+                    || (key !== receiptKey(chatId, record.messageIndex, signatures[record.messageIndex])
+                        && key !== receiptKey(chatId, record.messageIndex, legacySignatures[record.messageIndex])))) {
                 this.records.delete(key);
                 void this.storage.remove(key);
             }
         }
-        this.restoreChatReceipts(chatId, context.chat, signatures);
+        this.restoreChatReceipts(chatId, context.chat, signatures, legacySignatures);
 
         const pending = this.pending;
-        if (pending && (pending.chatId !== chatId || pending.expires < Date.now())) {this.pending = undefined;}
-        const lastMessage = context.chat.at(-1);
-        if (this.pending && lastMessage?.is_user && lastMessage.mes === this.pending.text) {
+        if (pending && (pending.chatId !== chatId || pending.expires < Date.now()
+            || context.chat.length < pending.messageIndex
+            || (signatures[pending.messageIndex - 1] || '') !== pending.signature)) {this.pending = undefined;}
+        // 酒馆在入列前会执行输入正则和宏替换；按预留楼层与前文绑定本轮，允许随后追加助手消息。
+        const pendingMessage = pending && context.chat[pending.messageIndex];
+        if (this.pending && pendingMessage) {
             this.pending = undefined;
-            this.record(chatId, lastMessage, pending!.receipt);
-            return;
+            if (pendingMessage.is_user) {
+                this.record(chatId, pendingMessage, pending!.receipt);
+                return;
+            }
         }
 
         for (const root of document.querySelectorAll?.('#chat .mes[mesid]') || []) {
