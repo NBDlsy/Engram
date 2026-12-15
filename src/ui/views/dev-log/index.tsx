@@ -7,7 +7,7 @@
  * - 极简主义布局
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     ArrowDownToLine,
     ChevronDown,
@@ -73,7 +73,15 @@ export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
     const [defaultGroupExpanded, setDefaultGroupExpanded] = useState(true);
     const [defaultDataExpanded, setDefaultDataExpanded] = useState(false);
 
+    const viewRef = useRef<HTMLDivElement>(null);
     const bottomRef = useRef<HTMLDivElement>(null);
+
+    useLayoutEffect(() => {
+        if (activeTab !== 'model') {return;}
+        // 模型日志按最新在前排列；重置 MainLayout 的共享滚动区，取消运行日志遗留的平滑滚动。
+        const scroll = viewRef.current?.closest('main')?.firstElementChild;
+        if (scroll instanceof HTMLElement) {scroll.scrollTo({ top: 0, behavior: 'instant' });}
+    }, [activeTab]);
 
     // 初始化和订阅日志
     useEffect(() => {
@@ -110,10 +118,10 @@ export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
 
     // 自动滚动
     useEffect(() => {
-        if (autoScroll && bottomRef.current) {
+        if (activeTab === 'runtime' && autoScroll && bottomRef.current) {
             bottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-    }, [filteredLogs, autoScroll]);
+    }, [activeTab, filteredLogs, autoScroll]);
 
     const handleClear = useCallback(async () => {
         await Logger.clear();
@@ -134,7 +142,7 @@ export const DevLog: React.FC<DevLogProps> = ({ initialTab }) => {
     }, []);
 
     return (
-        <div className="flex flex-col h-full">
+        <div ref={viewRef} className="flex flex-col h-full">
             {/* 页面标题 - 统一样式 */}
             {/* 页面标题 - 统一样式 */}
             <PageTitle

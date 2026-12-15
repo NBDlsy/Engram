@@ -593,6 +593,56 @@ try {
                 })`);
                 await reloadLogs();
                 await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                const modelScrollPosition = () => evaluate(`(() => {
+                    const view = document.querySelector('[data-testid="model-log"]');
+                    const latest = view.querySelector('[data-testid="model-log-entry"]');
+                    const positions = [];
+                    let container = latest.parentElement;
+                    let visible = true;
+                    while (container?.closest('.engram-app-root')) {
+                        if (['auto', 'scroll'].includes(getComputedStyle(container).overflowY)) {
+                            const rect = container.getBoundingClientRect(), item = latest.getBoundingClientRect();
+                            positions.push(container.scrollTop);
+                            visible = visible && item.top >= rect.top - 1 && item.top < rect.bottom;
+                        }
+                        container = container.parentElement;
+                    }
+                    return { positions, visible, latest: latest.textContent };
+                })()`);
+                const assertLatestModelVisible = async message => {
+                    await pause(500);
+                    const position = await modelScrollPosition();
+                    assert.ok(position.positions.every(top => top <= 1) && position.visible,
+                        `${message}: ${JSON.stringify(position)}`);
+                };
+                await assertLatestModelVisible('刷新后默认显示顶部的最新模型日志');
+                await evaluate(`(() => {
+                    const latest = document.querySelector('[data-testid="model-log-entry"]');
+                    let container = latest.parentElement;
+                    while (container?.closest('.engram-app-root')) {
+                        if (['auto', 'scroll'].includes(getComputedStyle(container).overflowY)) {
+                            container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+                        }
+                        container = container.parentElement;
+                    }
+                })()`);
+                assert.ok((await modelScrollPosition()).positions.some(top => top > 0), '模拟向下阅读旧日志');
+                await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root button')).find(button => button.textContent.trim() === '运行日志').click()`);
+                await waitFor(`!document.querySelector('[data-testid="model-log"]')`);
+                await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root button')).find(button => button.textContent.trim() === '模型日志').click()`);
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                await assertLatestModelVisible('从运行日志切回模型日志时回到最新记录');
+                await evaluate(`document.querySelector('#engram-layout-root main > div').scrollTo({ top: 600, behavior: 'instant' })`);
+                await openRecallLogs();
+                await evaluate(`Array.from(document.querySelectorAll('#engram-panel-root button')).find(button => button.textContent.trim() === '模型日志').click()`);
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                await assertLatestModelVisible('再次打开模型日志时不保留旧滚动位置');
+                await evaluate(`document.querySelector('#engram-layout-root main > div').scrollTo({ top: 600, behavior: 'instant' })`);
+                await evaluate(`document.querySelector('button[title="关闭扩展"]').click()`);
+                await waitFor(`!document.getElementById('engram-panel-root')`);
+                await evaluate(`document.getElementById('engram-drawer-icon').click()`);
+                await waitFor(`document.querySelectorAll('[data-testid="model-log-entry"]').length === 30`);
+                await assertLatestModelVisible('关闭扩展后重开模型日志时显示最新记录');
                 await evaluate(`document.querySelector('[data-testid="model-log-entry"]').firstElementChild.click()`);
                 await waitFor(`document.querySelector('[data-testid="model-log"]').textContent.includes('页面已刷新，未保存调用结果')`);
                 assert.ok(await evaluate(`document.querySelector('[data-testid="model-log-entry"]').textContent.includes('history-system-29')`));
