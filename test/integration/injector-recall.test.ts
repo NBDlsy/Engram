@@ -845,3 +845,156 @@ it.each(['edit', 'chat', 'cancel'])('过期预处理结果不能展示为当前�
     await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false, signal: controller.signal }, false);
     expect(display).not.toHaveBeenCalled();
 });
+
+
+it.each(['normal', 'regenerate', 'swipe'])('召回成功后模型连接失败，%s 重试复用结果而不依赖消息对象上的标记', async type => {
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    const clear = vi.spyOn(recallDecisionDisplay, 'clearMessage');
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    const receipt = display.mock.calls[0][2];
+    await vi.advanceTimersByTimeAsync(1000);
+    // 429 / 524 后酒馆结束本次生成，并用新的参数、消息对象发起下一次模型请求。
+    await handlers.get(TavernEventType.GENERATION_ENDED)!();
+    context.chat = context.chat.map(({ _engram_processed, ...message }: any) => ({ ...message }));
+    await handle(type, { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledTimes(1);
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(display).toHaveBeenLastCalledWith('injector-A', context.chat[0], receipt);
+    expect(context.chat[0]._engram_processed).toBe(true);
+});
+
+it('召回成功后模型请求被终止，换新请求信号也不重新召回', async () => {
+    const controller = new AbortController();
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false, signal: controller.signal }, false);
+    controller.abort();
+    await handlers.get(TavernEventType.GENERATION_STOPPED)!();
+    await vi.advanceTimersByTimeAsync(1000);
+    delete context.chat[0]._engram_processed;
+    await handle('normal', { automatic_trigger: false, signal: new AbortController().signal }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+});
+
+it.each(['normal', 'regenerate'])('模型重试删除本轮助手回复时，%s 保留已成功的召回', async type => {
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    context.chat.push({ name: 'Assistant', is_user: false, mes: '失败的回复' });
+    context.chat.pop();
+    await handlers.get(TavernEventType.MESSAGE_DELETED)!(1);
+    delete context.chat[0]._engram_processed;
+    await handle(type, { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+});
+
+it.each(['normal', 'regenerate'])('召回成功后编辑用户问题，%s 即便复用请求参数也重新召回', async type => {
+    const params = { automatic_trigger: false };
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', params, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    context.chat[0].mes = '编辑后的问题';
+    await handlers.get(TavernEventType.MESSAGE_EDITED)!(0);
+    await handle(type, params, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+    expect(retriever.search).toHaveBeenLastCalledWith('编辑后的问题', undefined);
+});
+
+it('本轮用户消息被删除后同文重发，不复用上一次成功召回', async () => {
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    context.chat.pop();
+    await handlers.get(TavernEventType.MESSAGE_DELETED)!(0);
+    context.chat.push({ name: 'User', is_user: true, mes: 'Alice' });
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it('检索失败不保存成功缓存，同一消息和请求参数可以立即重试召回', async () => {
+    vi.mocked(retriever.search).mockRejectedValueOnce(new Error('检索失败'));
+    const params = { automatic_trigger: false };
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', params, false);
+    await handle('normal', params, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenCalledTimes(1);
+});
+
+it('成功的空召回也可复用，模型重试不会再次检索或恢复旧事件', async () => {
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], recalledEntities: [] });
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    delete context.chat[0]._engram_processed;
+    const refresh = vi.spyOn(MacroService, 'refreshEngramCache').mockResolvedValue();
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith([], [], undefined, expect.any(Function));
+});
+
+
+it('前文内容变化后不能沿用同一问题的成功召回', async () => {
+    context.chat.unshift({ name: 'Assistant', is_user: false, mes: '旧前文' });
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    context.chat[0].mes = '新前文';
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it('新一轮同文用户输入不能命中上一轮成功缓存', async () => {
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    context.chat.push({ name: 'Assistant', is_user: false, mes: '已有回复' },
+        { name: 'User', is_user: true, mes: 'Alice' });
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it('切换聊天再返回原聊天，也不沿用旧聊天的成功召回', async () => {
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    context.chatId = 'injector-B';
+    await handlers.get(TavernEventType.CHAT_CHANGED)!();
+    context.chatId = 'injector-A';
+    await handlers.get(TavernEventType.CHAT_CHANGED)!();
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+});
+
+it('输入框召回成功后重试，以及用户消息随后入列，均复用同一轮结果', async () => {
+    context.chat = [{ name: 'Assistant', is_user: false, mes: '已有回复' }];
+    const textarea = { value: 'Alice', dispatchEvent: vi.fn() };
+    vi.spyOn(document, 'querySelector').mockReturnValue(textarea as any);
+    const pending = vi.spyOn(recallDecisionDisplay, 'recordPending').mockImplementation(() => {});
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(pending).toHaveBeenCalledTimes(2);
+    context.chat.push({ name: 'User', is_user: true, mes: 'Alice', send_date: 123 });
+    textarea.value = '';
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(1);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[1], expect.objectContaining({ status: 'applied', events: 1 }));
+});
+
+it('复用缓存时消息被编辑，不能回写旧问题的处理标记或回执', async () => {
+    const handle = handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!;
+    await handle('normal', { automatic_trigger: false }, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    delete context.chat[0]._engram_processed;
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    vi.spyOn(MacroService, 'refreshEngramCache').mockImplementationOnce(async () => {
+        context.chat[0].mes = '新的问题';
+    });
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(display).not.toHaveBeenCalled();
+    expect(context.chat[0]._engram_processed).toBeUndefined();
+    await handle('normal', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+    expect(retriever.search).toHaveBeenLastCalledWith('新的问题', undefined);
+});

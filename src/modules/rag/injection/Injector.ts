@@ -13,7 +13,8 @@
 import { SettingsManager } from '@/config/settings';
 import { DEFAULT_RECALL_CONFIG } from '@/config/types/defaults';
 import { LogModule, Logger } from '@/core/logger';
-import { EventBus, MacroService, TavernEventType, getCurrentChatId, getSTContext } from '@/integrations/tavern';
+import { getEventSource } from '@/data/EventIdentity';
+import { EventBus, MacroService, TavernEventType, getCurrentChatId, getSTContext, type STMessage } from '@/integrations/tavern';
 import { preprocessor } from '@/modules/preprocessing';
 import { retriever, type RetrievalResult } from '@/modules/rag/retrieval/Retriever';
 import { regexProcessor } from "@/modules/workflow/steps/processing/RegexProcessor";
@@ -58,12 +59,24 @@ function appliedRecallReceipt(result: RetrievalResult): Pick<RecallDecisionRecei
     return { events: recalls.length, appliedDecision: JSON.stringify({ recalls }) };
 }
 
+/** 只保存当前轮已成功应用的结果，不依赖重试时会被重建的参数或消息对象。 */
+interface SuccessfulRecall {
+    chatId: string;
+    messageIndex: number;
+    text: string;
+    sendDate?: STMessage['send_date'];
+    historySignature: string;
+    eventIds?: string[];
+    entityIds?: string[];
+    receipt?: RecallDecisionReceipt;
+}
+
 class Injector {
     private isInitialized = false;
     private isProcessing = false; // 防止重入
     private processingTask: { cancel: () => void } | null = null;
     private generationEpoch = 0;
-    private cacheInvalid = false; // V0.9.5: 缓存失效标记（用户编辑消息后设为 true）
+    private successfulRecall: SuccessfulRecall | null = null;
 
     /**
      * Initialize the Injector
@@ -94,7 +107,7 @@ class Injector {
             this.generationEpoch++;
             Logger.debug(LogModule.RAG_INJECT, '捕获到 CHAT_CHANGED 事件');
             this.isProcessing = false;
-            this.cacheInvalid = false; // 切换聊天时重置缓存状态
+            this.successfulRecall = null;
             storyContextService.clear(); recallCorpusCache.invalidate();
             MacroService.clearCache();
             MacroService.refreshCache([], []).catch(error => {
@@ -109,21 +122,31 @@ class Injector {
             const msg = context?.chat?.[msgIndex];
             if (msg?.is_user) {
                 delete (msg as any)._engram_processed;
-                this.cacheInvalid = true;
+                if (this.successfulRecall && msgIndex <= this.successfulRecall.messageIndex) {
+                    this.successfulRecall = null;
+                }
                 Logger.info(LogModule.RAG_INJECT, '用户消息被编辑，标记召回缓存失效', { msgIndex });
             }
         });
-        EventBus.on(TavernEventType.MESSAGE_DELETED, async () => {
-            // 删除后立即重发也必须重新处理；旧任务及其延迟解锁不能影响新请求。
+        EventBus.on(TavernEventType.MESSAGE_DELETED, async (...args: unknown[]) => {
+            // 模型重试删除助手回复时保留本轮召回；删除用户问题或前文才失效。
             this.processingTask?.cancel();
             this.generationEpoch++;
             this.isProcessing = false;
-            this.cacheInvalid = true;
+            const cached = this.successfulRecall;
+            const chat = getSTContext()?.chat || [];
+            const message = cached && chat[cached.messageIndex];
+            const deletedIndex = Number(args[0]);
+            if (cached && message?.is_user
+                && (!Number.isInteger(deletedIndex) || deletedIndex > cached.messageIndex)
+                && this.matchesSuccessfulRecall(chat, cached.messageIndex, message.mes, message.send_date)) {
+                return;
+            }
+            this.successfulRecall = null;
             await MacroService.refreshEngramCache([], []);
         });
         const refreshStory = async () => {
             if (SettingsManager.get('apiSettings')?.recallConfig?.storyContext?.enabled === false) {return;}
-            this.cacheInvalid = true;
             await MacroService.refreshEngramCache();
         };
         for (const event of [TavernEventType.CHARACTER_MESSAGE_RENDERED, TavernEventType.GENERATION_ENDED,
@@ -134,6 +157,19 @@ class Injector {
         this.isInitialized = true;
         Logger.success(LogModule.RAG_INJECT, 'V0.8 Injector 初始化完成');
         console.log('[Injector] ✅ V0.8 Initialized - Listening for GENERATION_AFTER_COMMANDS');
+    }
+
+    private recallHistorySignature(chat: STMessage[], messageIndex: number): string {
+        // 不包含 extra、处理标记和本轮助手回复，重建消息对象不会改变召回上下文。
+        return getEventSource('chat', [0, messageIndex], JSON.stringify(chat.slice(0, messageIndex)
+            .map(message => [message.name, message.is_user, message.is_system, message.mes, message.send_date]))).fingerprint;
+    }
+
+    private matchesSuccessfulRecall(chat: STMessage[], messageIndex: number, text: string, sendDate?: STMessage['send_date']): boolean {
+        const cached = this.successfulRecall;
+        return !!cached && cached.chatId === getCurrentChatId() && cached.messageIndex === messageIndex
+            && cached.text === text && (cached.sendDate === undefined || cached.sendDate === sendDate)
+            && cached.historySignature === this.recallHistorySignature(chat, messageIndex);
     }
 
     private async applyRecallResult(result: RetrievalResult, isCurrent: () => boolean): Promise<boolean> {
@@ -170,27 +206,6 @@ class Injector {
             // Quiet/impersonate 始终跳过
             if (type === 'quiet' || type === 'impersonate') {
                 Logger.debug(LogModule.RAG_INJECT, `跳过 ${type} 类型生成`);
-                return;
-            }
-
-            // Regenerate/swipe 时检查缓存是否失效
-            if (isRetry) {
-                if (SettingsManager.get('apiSettings')?.recallConfig?.storyContext?.enabled !== false) {
-                    const chat = getSTContext()?.chat || [];
-                    const throughFloor = chat.length - (chat.at(-1)?.is_user === false ? 1 : 0);
-                    await MacroService.refreshEngramCache(undefined, undefined, { throughFloor, persist: false });
-                }
-                if (!this.cacheInvalid) {
-                    Logger.debug(LogModule.RAG_INJECT, `${type} 使用召回缓存，跳过重新召回`);
-                    return;
-                }
-                Logger.info(LogModule.RAG_INJECT, `${type} 检测到缓存失效（用户编辑了消息），执行重新召回`);
-                // 继续执行，不 return
-            }
-
-            // 检查是否已被处理（防止重复）
-            if (params._engram_processed) {
-                Logger.debug(LogModule.RAG_INJECT, '已被处理，跳过');
                 return;
             }
 
@@ -238,21 +253,12 @@ class Injector {
                 while (lastMessageIndex >= 0 && !chat[lastMessageIndex].is_user) {lastMessageIndex--;}
             }
             const lastMessage = chat[lastMessageIndex];
-            const wasProcessed = Boolean((lastMessage as any)?._engram_processed);
 
             // 严格校验：最新消息是否为用户消息
             let userInput = '';
             let targetSource: 'chat' | 'textarea' = 'chat';
 
             if (lastMessage && lastMessage.is_user) {
-                // V0.9.12 Fix: Check duplication on retry
-                // @ts-expect-error
-                if (lastMessage._engram_processed && !isRetry) {
-                    Logger.debug(LogModule.RAG_INJECT, '消息已标记为已处理 (Prevent Re-entry)', {
-                        index: lastMessageIndex
-                    });
-                    return;
-                }
                 userInput = lastMessage.mes;
             } else {
                 // [Strategy 2] Fallback: 尝试读取输入框
@@ -260,6 +266,7 @@ class Injector {
                 if (textarea && textarea.value && textarea.value.trim().length > 0) {
                     userInput = textarea.value;
                     targetSource = 'textarea';
+                    lastMessageIndex = chatLength;
                     Logger.info(LogModule.RAG_INJECT, '最新消息未入列，使用 Textarea 作为输入源 (Strategy 2)', {
                         preview: userInput.slice(0, 50)
                     });
@@ -287,6 +294,28 @@ class Injector {
                 }
                 return (document.querySelector('#send_textarea') as HTMLTextAreaElement | null)?.value === userInput;
             };
+
+            // 无论 normal、regenerate 还是 swipe，只要本轮问题和前文未变就复用成功结果。
+            // 只刷新宏注入，不再执行预处理、向量检索、重排或类脑轮次更新。
+            if (this.matchesSuccessfulRecall(chat, lastMessageIndex, userInput,
+                targetSource === 'chat' ? lastMessage.send_date : undefined)) {
+                const cached = this.successfulRecall!;
+                MacroService.setUserInput(userInput);
+                const storyOptions = isRetry ? { throughFloor: lastMessageIndex + 1, persist: false } : undefined;
+                await MacroService.refreshEngramCache(cached.eventIds, cached.entityIds, storyOptions, isCurrent);
+                if (!isCurrent()) {return;}
+                params._engram_processed = true;
+                if (targetSource === 'chat') {
+                    (lastMessage as any)._engram_processed = true;
+                    if (cached.receipt) {recallDecisionDisplay.record(chatId, lastMessage, cached.receipt);}
+                } else if (cached.receipt) {
+                    recallDecisionDisplay.recordPending(chatId, userInput, cached.receipt);
+                }
+                Logger.debug(LogModule.RAG_INJECT, `${type} 复用本轮成功召回，仅重试模型生成`);
+                return;
+            }
+            this.successfulRecall = null;
+            const wasProcessed = Boolean((lastMessage as any)?._engram_processed);
 
             // 获取配置
             let apiSettings, recallConfig, preprocessorConfig;
@@ -317,7 +346,8 @@ class Injector {
             const shouldTriggerRecall = recallConfig.enabled || isKeywordOnly;
             if (recallConfig.storyContext?.enabled !== false) {
                 MacroService.setUserInput(userInput);
-                await MacroService.refreshEngramCache();
+                await MacroService.refreshEngramCache(undefined, undefined,
+                    isRetry ? { throughFloor: lastMessageIndex + 1, persist: false } : undefined, isCurrent);
                 if (!isCurrent()) {return;}
             }
 
@@ -335,7 +365,6 @@ class Injector {
             // 开始处理
             if (this.isProcessing || !isCurrent()) {return;}
             this.isProcessing = true;
-            this.cacheInvalid = false; // 重置缓存失效标记
             params._engram_processed = true; // 标记 Params 已处理
             if (targetSource === 'chat') {
                 // @ts-expect-error
@@ -347,13 +376,13 @@ class Injector {
             const queries: string[] = [];
             let preprocessResult: import('@/modules/preprocessing/types').PreprocessingResult | null = null;
             let decisionReceipt: RecallDecisionReceipt | undefined;
+            let appliedResult: RetrievalResult | undefined;
             let completed = false;
             const cancel = () => {
                 if (this.processingTask !== task) {return;}
                 if (!completed) {
                     delete params._engram_processed;
                     if (targetSource === 'chat') {delete (lastMessage as any)._engram_processed;}
-                    this.cacheInvalid = true;
                 }
                 this.processingTask = null;
                 this.isProcessing = false;
@@ -449,6 +478,7 @@ class Injector {
                                 const accepted = agenticResult.agenticDecisionAccepted ?? agenticResult.nodes.length > 0;
                                 if (accepted && agenticResult.nodes.length > 0) {
                                     if (!await this.applyRecallResult(agenticResult, isCurrent)) {return;}
+                                    appliedResult = agenticResult;
                                     ragHandled = true;
                                     if (decisionReceipt) {
                                         decisionReceipt.status = 'applied';
@@ -523,6 +553,7 @@ class Injector {
                                 if (!ragHandled) {keywordFallback = true;}
                             }
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
+                            appliedResult = recallResult;
                             if (decisionReceipt) {
                                 decisionReceipt.status = ragHandled ? 'applied'
                                     : keywordFallback || decisionReceipt.decision ? 'fallback' : 'applied';
@@ -612,7 +643,17 @@ class Injector {
                         recallDecisionDisplay.recordPending(chatId, finalOutput, decisionReceipt);
                     }
                 }
-                completed = true;
+                completed = shouldTriggerRecall ? appliedResult !== undefined : preprocessResult?.success === true;
+                if (completed) {
+                    this.successfulRecall = {
+                        chatId, messageIndex: lastMessageIndex, text: finalOutput,
+                        sendDate: targetSource === 'chat' ? lastMessage.send_date : undefined,
+                        historySignature: this.recallHistorySignature(chat, lastMessageIndex),
+                        eventIds: appliedResult?.nodes.map(node => node.id),
+                        entityIds: appliedResult ? (appliedResult.recalledEntities || []).map(entity => entity.id) : undefined,
+                        receipt: decisionReceipt,
+                    };
+                }
 
             } finally {
                 params.signal?.removeEventListener('abort', cancel);
