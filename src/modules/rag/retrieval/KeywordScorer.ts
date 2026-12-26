@@ -103,7 +103,22 @@ export class KeywordScorer {
             strength = Math.min(0.14, Math.max(0, ...specificities) * 0.1
                 + specificities.filter(value => value >= 0.6).length * 0.015);
         }
-        const keywordScore = Math.min(cap[source], (summaryOnly ? base[source] - 0.15 : base[source]) + strength);
+        // 共同人物可能让多条事件的主来源同分，但不能因此丢掉增强查询/近期对话的具体剧情。
+        // 只补充主来源尚未命中的地点、主题、摘要、标题及时间锚点；重复人物不重复加分。
+        const primaryKeys = new Set([...metadata, ...hit.topics, ...hit.summaryTerms].map(key => key.toLowerCase()));
+        const supplementalStrength = (support: KeywordMatchEvidence) => {
+            const novelStrength = (keys: string[]) => keys.filter(key => !primaryKeys.has(key.toLowerCase()))
+                .reduce((sum, key) => sum + this.specificity(key), 0);
+            return Math.min(0.12, Math.min(0.09, novelStrength([...support.locations, ...support.topics]) * 0.06)
+                + Math.min(0.035, novelStrength(support.summaryTerms) * 0.025)
+                + (support.titleExact && !hit.titleExact ? 0.08 : 0)
+                + (support.timeAnchorMatch && !hit.timeAnchorMatch ? 0.04 : 0));
+        };
+        // 模型增强词比普通近期背景更能定位具体事件；更早背景不参与补分，仍保留原来源优先级与上限。
+        const recentBonus = source === 'current' ? supplementalStrength(evidence.recent) * 0.5 : 0;
+        const enhancedBonus = source === 'current' || source === 'recent' ? supplementalStrength(evidence.enhanced) : 0;
+        const keywordScore = Math.min(cap[source], (summaryOnly ? base[source] - 0.15 : base[source]) + strength
+            + Math.max(recentBonus, enhancedBonus));
         const describe = (label: string, hits: KeywordMatchEvidence) => {
             const parts = [hits.roles.length ? `人物 ${hits.roles.join('、')}` : '',
                 hits.locations.length ? `地点 ${hits.locations.join('、')}` : '',
@@ -118,6 +133,6 @@ export class KeywordScorer {
             keywordEvidence: { source, ...evidence },
             reason: [describe('本轮', evidence.current), describe('最近背景', evidence.recent),
                 source === 'background' ? describe('历史背景', evidence.background) : '',
-                source === 'enhanced' ? describe('增强查询', evidence.enhanced) : ''].filter(Boolean).join('；') };
+                source === 'enhanced' || enhancedBonus > 0 ? describe('增强查询', evidence.enhanced) : ''].filter(Boolean).join('；') };
     }
 }

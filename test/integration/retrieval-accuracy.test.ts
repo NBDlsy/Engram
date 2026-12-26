@@ -151,6 +151,66 @@ describe('Agentic 关键词兜底', () => {
         expect(config).toEqual(saved);
     });
 
+    it.each([false, true])('增强查询中的具体事件不会被本轮共同人物遮掉（类脑=%s）', async brainEnabled => {
+        config.useAgenticRAG = true;
+        config.useKeywordRecall = false;
+        config.useEmbedding = true;
+        config.useRerank = true;
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: brainEnabled };
+        config.keywordTopK = { events: 1, entities: 3 };
+        const promise = eventNode('promise', '艾莉丝', 1);
+        promise.structured_kv.event = '旧钟楼约定';
+        promise.summary = '艾莉丝答应在旧钟楼归还怀表。';
+        const unrelated = ['午餐', '散步', '购物', '修剪花园', '整理账本'].map((title, index) => {
+            const event = eventNode('unrelated-' + index, '艾莉丝', 100 + index);
+            event.structured_kv.event = title;
+            event.summary = '艾莉丝' + title + '。';
+            return event;
+        });
+        await getDbForChat(chatId).events.bulkPut([promise, ...unrelated]);
+        const saved = JSON.parse(JSON.stringify(config));
+        const input = '艾莉丝，你还记得吗？';
+        tavern.chat = [
+            { name: 'Alice', is_user: false, mes: '艾莉丝今天吃了午餐，之后散步、购物和整理账本。' },
+            { name: 'User', is_user: true, mes: input },
+        ];
+        const result = await retriever.search(input, ['旧钟楼约定'], { keywordFallback: true });
+        expect(result.nodes.map(event => event.id)).toEqual(['promise']);
+        expect(result.candidates?.[0].keywordEvidence.source).toBe('current');
+        expect(result.candidates?.[0].reason).toContain('增强查询');
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+        expect(config).toEqual(saved);
+    });
+
+    it.each(['recent', 'enhanced'])('%s 的具体剧情证据能区分共同人物同分事件，但不重复奖励人物', source => {
+        const promise = eventNode('promise', '艾莉丝', 1);
+        promise.structured_kv.event = '旧钟楼约定';
+        const meal = eventNode('meal', '艾莉丝', 999);
+        meal.structured_kv.event = '午餐';
+        const scorer = new KeywordScorer('艾莉丝', source === 'recent' ? '艾莉丝的旧钟楼约定' : '',
+            '', source === 'enhanced' ? '艾莉丝的旧钟楼约定' : '');
+        [promise, meal].forEach(event => scorer.observe(event));
+        const relevant = scorer.score(promise)!;
+        const personOnly = scorer.score(meal)!;
+        expect(relevant.keywordScore).toBeGreaterThan(personOnly.keywordScore!);
+        expect(relevant.reason).toContain(source === 'recent' ? '最近背景' : '增强查询');
+        const baseline = new KeywordScorer('艾莉丝');
+        [promise, meal].forEach(event => baseline.observe(event));
+        expect(personOnly.keywordScore).toBe(baseline.score(meal)!.keywordScore);
+    });
+
+    it('重复原文的增强词和更早背景不额外抬高本轮关键词分数', () => {
+        const event = eventNode('promise', '艾莉丝');
+        event.structured_kv.event = '旧钟楼约定';
+        const baseline = new KeywordScorer('艾莉丝的旧钟楼约定');
+        const repeated = new KeywordScorer('艾莉丝的旧钟楼约定', '艾莉丝的旧钟楼约定',
+            '艾莉丝的旧钟楼约定', '艾莉丝的旧钟楼约定');
+        baseline.observe(event);
+        repeated.observe(event);
+        expect(repeated.score(event)!.keywordScore).toBe(baseline.score(event)!.keywordScore);
+    });
+
     it('手动兜底预览复用候选并且不记录召回日志', async () => {
         config.useKeywordRecall = false;
         await getDbForChat(chatId).events.put(eventNode('preview-fallback'));
