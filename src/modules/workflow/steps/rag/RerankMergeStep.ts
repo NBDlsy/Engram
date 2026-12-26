@@ -88,10 +88,13 @@ export class RerankMergeStep implements IStep {
         const rankedCandidates = scoreAndSort(candidates, 0);
         const limit = Number.isFinite(hardLimit) ? Math.max(0, Math.floor(hardLimit)) : 50;
         const limitedCandidates = rankedCandidates.slice(0, limit);
-        context.data.filteredRecalls = rankedCandidates.slice(limit, limit + 30).map(candidate => ({
+        // 关键词淘汰记录可能被独立向量路重新召回；不能同时把它标成已召回和已淘汰。
+        const previousFiltered = (context.data.filteredRecalls || []).filter((item: { category: string; id: string }) =>
+            item.category !== 'event' || !candidateMap.has(item.id));
+        context.data.filteredRecalls = [...previousFiltered, ...rankedCandidates.slice(limit, limit + 30).map(candidate => ({
             category: 'event', id: candidate.id, label: candidate.node?.structured_kv?.event || candidate.id,
             score: candidate.hybridScore, reason: '超过合并候选上限'
-        }));
+        }))].slice(0, 60);
 
         context.data.originalCandidateCount = candidates.length;
         context.data.keywordHardLimit = hardLimit;

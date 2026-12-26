@@ -1158,3 +1158,156 @@ describe('第二阶段相关性与关联筛选', () => {
         expect(context.data!.candidates.map((event: any) => event.id)).toEqual(['vector']);
     });
 });
+
+
+describe('多人物聊天的本轮焦点', () => {
+    async function setupConversation() {
+        config.keywordTopK = { events: 50, entities: 15 };
+        config.selection = { enabled: true, eventLimit: 20, entityLimit: 8, maxTokens: 10000, minScore: 0.3 };
+        tavern.characterId = 0;
+        tavern.characters = [{ name: '白川' }];
+        tavern.chat = [
+            { is_user: false, name: '白川', mes: '（白川坐在窗边，翻看纸张。）' },
+            { is_user: true, name: '玩家', mes: '我去找另一个人。' },
+            { is_user: false, name: '白川', mes: '（阿岚把手撑在桌边，等你接着说。）' }
+        ];
+        const aEvents = Array.from({ length: 5 }, (_, i) => eventNode('focus-' + i, '阿岚', i + 1));
+        const bEvents = Array.from({ length: 20 }, (_, i) => eventNode('background-' + i, '白川', i + 100));
+        await getDbForChat(chatId).events.bulkPut([...aEvents, ...bEvents]);
+        // 正文生成的 A 尚没有实体档案，不能依赖角色卡或实体表判断焦点。
+        await getDbForChat(chatId).entities.put(entityNode('card-person', '白川'));
+        return { aEvents, bEvents };
+    }
+
+    it.each([false, true])('明确在与 A 互动时，不用背景 B 的独立事件填满 20 条（类脑=%s）', async (brainEnabled) => {
+        const { aEvents } = await setupConversation();
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: brainEnabled, workingLimit: 30, shortTermLimit: 35 };
+        const result = await retriever.search('阿岚，你还记得以前的事吗？', undefined, { keywordFallback: true });
+        expect(new Set(result.nodes.map(event => event.id))).toEqual(new Set(aEvents.map(event => event.id)));
+        expect(result.recalledEntities?.map(entity => entity.id)).not.toContain('card-person');
+        expect(result.filteredRecalls).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: 'background-0', reason: '仅命中非本轮人物的背景，缺少本轮剧情联系' })
+        ]));
+        expect(config.selection?.eventLimit).toBe(20);
+    });
+
+    it('本轮仅用“你”时，可由最近正文的唯一人物 A 承接，而非角色卡消息名 B', async () => {
+        const { aEvents } = await setupConversation();
+        const result = await retriever.search('你还记得以前的事吗？', undefined, { keywordFallback: true });
+        expect(new Set(result.nodes.map(event => event.id))).toEqual(new Set(aEvents.map(event => event.id)));
+        expect(result.recalledEntities?.map(entity => entity.id)).not.toContain('card-person');
+    });
+
+    it('B 对当前话题有具体联系、共同人物、锁定或关联关系时仍保留，不做人物白名单', async () => {
+        await setupConversation();
+        const relevant = eventNode('related-story', '白川');
+        relevant.structured_kv.event = '归还怀表';
+        relevant.summary = '白川曾归还怀表。';
+        const shared = eventNode('shared-story', '白川');
+        shared.structured_kv.role.push('阿岚');
+        const locked = eventNode('locked-story', '白川');
+        locked.is_locked = true;
+        await getDbForChat(chatId).events.bulkPut([relevant, shared, locked]);
+        const aEntity = entityNode('focus-person', '阿岚');
+        aEntity.profile!.relations = [{ target: '白川', type: 'master' }];
+        await getDbForChat(chatId).entities.put(aEntity);
+        const result = await retriever.search('阿岚，归还怀表是怎么回事？', undefined, { keywordFallback: true });
+        expect(result.nodes.map(event => event.id)).toEqual(expect.arrayContaining(['related-story', 'shared-story', 'locked-story']));
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(false);
+        expect(result.recalledEntities?.map(entity => entity.id)).toContain('card-person');
+    });
+
+    it('最近同时出现 A/B 或第三人称指代有歧义时，不猜当前人物并误删另一人的记忆', async () => {
+        await setupConversation();
+        tavern.chat.at(-1).mes = '（阿岚和白川坐在桌边，等你接着说。）';
+        const result = await retriever.search('他还记得以前的事吗？', undefined, { keywordFallback: true });
+        expect(result.nodes.some(event => event.id.startsWith('focus-'))).toBe(true);
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(true);
+    });
+
+    it('忽略草稿与审视剧情中的角色卡 B，只用最近正文 A 判断焦点', async () => {
+        const { aEvents } = await setupConversation();
+        tavern.chat.at(-1).mes = '<draft_notes>白川是角色卡人物，分析白川的状态。</draft_notes>\n审视剧情：\n- 时间：2021-01-02（星期六）|20:00|晚上\n- 角色状态：白川清醒\n- 姿势：白川站立\n（阿岚把手撑在桌边，等你接着说。）';
+        const result = await retriever.search('你还记得吗？', undefined, { keywordFallback: true });
+        expect(new Set(result.nodes.map(event => event.id))).toEqual(new Set(aEvents.map(event => event.id)));
+        expect(result.recalledEntities?.map(entity => entity.id)).not.toContain('card-person');
+    });
+
+    it('最近 A 的具体话题可以保留只记在 B 名下的必要前因', async () => {
+        await setupConversation();
+        tavern.chat.at(-1).mes = '（阿岚提起了旧怀表的来历，等你接着说。）';
+        const relevant = eventNode('prior-cause', '白川');
+        relevant.structured_kv.event = '收到旧怀表';
+        relevant.summary = '白川在集市收到旧怀表。';
+        await getDbForChat(chatId).events.put(relevant);
+        const result = await retriever.search('你还记得吗？', undefined, { keywordFallback: true });
+        expect(result.nodes.map(event => event.id)).toContain('prior-cause');
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(false);
+        expect(result.recalledEntities?.map(entity => entity.id)).toContain('card-person');
+    });
+
+    it('事件摘要中明确关联 A 时，不因 role 只记录 B 就误删', async () => {
+        await setupConversation();
+        const related = eventNode('summary-link', '白川');
+        related.summary = '白川曾经向阿岚交付礼物。';
+        await getDbForChat(chatId).events.put(related);
+        const result = await retriever.search('你还记得吗？', undefined, { keywordFallback: true });
+        expect(result.nodes.map(event => event.id)).toContain('summary-link');
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(false);
+    });
+
+    it('本轮命中 A 的唯一别名时，沿用现有实体别名规则识别焦点', async () => {
+        const { aEvents } = await setupConversation();
+        const a = entityNode('focus-person', '阿岚');
+        a.aliases = ['岚岚'];
+        await getDbForChat(chatId).entities.put(a);
+        const result = await retriever.search('岚岚，你还记得吗？', undefined, { keywordFallback: true });
+        expect(new Set(result.nodes.map(event => event.id))).toEqual(new Set(aEvents.map(event => event.id)));
+    });
+
+    it.each(['他还记得吗？', '大家以前都经历过什么？'])('第三人称歧义或多人话题不根据最近的 A 强行过滤 B：%s', async query => {
+        await setupConversation();
+        const result = await retriever.search(query, undefined, { keywordFallback: true });
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(true);
+    });
+
+    it('不同人物的同名别名有歧义时，不擅自选择最近正文中的 A', async () => {
+        await setupConversation();
+        const a = entityNode('focus-person', '阿岚');
+        const b = entityNode('card-person', '白川');
+        a.aliases = b.aliases = ['小白'];
+        await getDbForChat(chatId).entities.bulkPut([a, b]);
+        const result = await retriever.search('小白，你还记得吗？', undefined, { keywordFallback: true });
+        expect(result.nodes.some(event => event.id.startsWith('focus-'))).toBe(true);
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(true);
+    });
+
+    it('预处理增强查询明确检索 B 时，保留原有跨人物复查行为', async () => {
+        await setupConversation();
+        const result = await retriever.search('阿岚，你还记得吗？', ['白川'], { keywordFallback: true });
+        expect(result.nodes.some(event => event.id.startsWith('background-'))).toBe(true);
+    });
+
+    it('独立向量路仍可保留语义相关的 B 事件，日志不同时把该事件标成已淘汰', async () => {
+        await setupConversation();
+        config.useEmbedding = true;
+        const db = getDbForChat(chatId);
+        const vectorEvent = (await db.events.get('background-0'))!;
+        vectorEvent.is_embedded = true;
+        vectorEvent.embedding = [1, 0];
+        await db.events.put(vectorEvent);
+        const result = await retriever.search('阿岚，你还记得吗？');
+        expect(result.nodes.map(event => event.id)).toContain('background-0');
+        expect(result.filteredRecalls?.some(item => item.category === 'event' && item.id === 'background-0')).toBe(false);
+        expect(result.filteredRecalls?.some(item => item.id === 'background-1')).toBe(true);
+    });
+
+    it('有效 Agentic 决策仍然直通，不用关键词人物筛选否决模型选中的必要背景', async () => {
+        await setupConversation();
+        const result = await retriever.agenticSearch([
+            { id: 'background-0', score: 0.95, reason: 'B 的历史事件是 A 当前话题的必要原因' }
+        ], { query: '阿岚，你还记得以前的事吗？' });
+        expect(result.agenticDecisionAccepted).toBe(true);
+        expect(result.nodes.map(event => event.id)).toEqual(['background-0']);
+    });
+});

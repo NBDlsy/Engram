@@ -10,7 +10,7 @@ import {
     compareScoredEvents,
     type ScoredEvent
 } from '@/modules/rag/retrieval/HybridScorer';
-import { buildRecallQuery } from '@/modules/rag/retrieval/QueryBuilder';
+import { buildRecallQuery, isUnrelatedBackgroundRecall, resolveRecallFocus } from '@/modules/rag/retrieval/QueryBuilder';
 import type { JobContext } from '../../core/JobContext';
 import type { IStep } from '../../core/Step';
 
@@ -79,6 +79,9 @@ export class KeywordRetrieveStep implements IStep {
         const allEntities = corpus.entities;
         const relationRecall = corpus.entityRecall;
         context.data.corpusCacheHit = cacheHit;
+        const focus = this.options.entityOnly ? undefined : resolveRecallFocus(sources.current, sources.recent, corpus.events, allEntities);
+        const focusReason = '仅命中非本轮人物的背景，缺少本轮剧情联系';
+        const filtered = context.data.filteredRecalls ||= [];
         const matches = recallConfig.enableEntityKeyword !== false && entityTopK > 0
             ? relationRecall.match(sources) : [];
         const currentEntityIds = new Set(matches.filter(match => match.source === 'current').map(match => match.id));
@@ -92,7 +95,6 @@ export class KeywordRetrieveStep implements IStep {
         const entityMap = new Map(
             allEntities.map((entity) => [entity.id, entity])
         );
-        const directEntities = matches.sort((a, b) => b.score - a.score || compareEntityIds(a.id, b.id)).slice(0, entityTopK);
 
         const keywordCandidates: ScoredEvent[] = [];
         if (
@@ -124,6 +126,11 @@ export class KeywordRetrieveStep implements IStep {
                         continue;
                     }
                     matchedEvents += 1;
+                    if (!relatedIds.has(event.id) && isUnrelatedBackgroundRecall(candidate, focus)) {
+                        if (filtered.length < 30) {filtered.push({ category: 'event', id: event.id,
+                            label: event.structured_kv?.event || event.id, score: candidate.keywordScore, reason: focusReason });}
+                        continue;
+                    }
                     keywordCandidates.push(candidate);
                     keywordCandidates.sort(compareScoredEvents);
                     if (keywordCandidates.length > eventTopK) {
@@ -138,6 +145,16 @@ export class KeywordRetrieveStep implements IStep {
                 context.data.keywordMatchedEvents = matchedEvents;
             }
         }
+
+        const relatedRoles = new Set(keywordCandidates.flatMap(candidate => candidate.node?.structured_kv?.role || [])
+            .filter((role): role is string => typeof role === 'string').map(role => role.toLowerCase().trim()));
+        const directEntities = matches.filter(match => {
+            const entity = entityMap.get(match.id)!;
+            if (!focus || match.source === 'current' || entity.type !== 'char' || entity.is_locked || entity.is_archived === false
+                || focus.names.includes(entity.name.toLowerCase().trim()) || relatedRoles.has(entity.name.toLowerCase().trim())) {return true;}
+            if (filtered.length < 30) {filtered.push({ category: 'entity', id: entity.id, label: entity.name, score: match.score, reason: focusReason });}
+            return false;
+        }).sort((a, b) => b.score - a.score || compareEntityIds(a.id, b.id)).slice(0, entityTopK);
 
         const relationConfig = { ...DEFAULT_RECALL_CONFIG.relationRecall, ...recallConfig.relationRecall };
         const boundedLimit = (value: number | undefined, fallback: number) =>
@@ -163,6 +180,7 @@ export class KeywordRetrieveStep implements IStep {
             events: keywordCandidates.length,
             entities: keywordEntityIds.length,
             entityOnly: Boolean(this.options.entityOnly),
+            focus,
             latencyMs: context.data.keywordRetrieveTime
         });
     }
