@@ -341,8 +341,8 @@ try {
         { name: '窄屏关键词总结后自动隐藏、面板重绘与服务器恢复', query: '?decision-display=1&decision-native=1&receipt-history=1&keyword-receipt=1', decisionDisplay: true, keywordReceipt: true, summaryHide: true, mobile: true },
         { name: 'Agentic总结后自动隐藏、面板重绘与服务器恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, summaryHide: true },
         { name: '窄屏Agentic总结后自动隐藏、面板重绘与服务器恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, summaryHide: true, mobile: true },
-        { name: '关键词零命中复查Agentic及有界结束', query: '?decision-display=1', decisionDisplay: true, keywordRetry: true },
-        { name: '窄屏关键词零命中复查Agentic及有界结束', query: '?decision-display=1', decisionDisplay: true, keywordRetry: true, mobile: true },
+        { name: '关键词零命中复查Agentic及有界结束', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, keywordRetry: true },
+        { name: '窄屏关键词零命中复查Agentic及有界结束', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, keywordRetry: true, mobile: true },
         { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
         { name: '窄屏回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, mobile: true },
         { name: '酒馆正则仅展示最终列表及紧凑排版', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, decisionNative: true, mobile: true },
@@ -1081,7 +1081,30 @@ try {
                         assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].mes`), '请回忆那晚他许下的承诺');
                         await assertFinalOnly();
                     }
-                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 未采用，已兜底 · 0 条事件');
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 未采用，兜底未命中 · 0 条事件');
+                    await evaluate(`(() => {
+                        const context = window.SillyTavern.getContext();
+                        sessionStorage.setItem('engram-receipt-fixture-' + window.__browserRun,
+                            JSON.stringify({ chatId: context.chatId, chat: context.chat, enabled: true }));
+                        window.__beforeZeroReceiptReload = true;
+                    })()`);
+                    await call('Page.reload', { ignoreCache: true });
+                    await waitFor(`document.readyState === 'complete' && window.__beforeZeroReceiptReload !== true
+                        && document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'fallback'`);
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`),
+                        'Agentic 召回 · 未采用，兜底未命中 · 0 条事件', '旧零事件回执恢复后也不能标成兜底命中');
+                    assert.equal(await evaluate('window.__decisionCalls'), 0, '恢复零事件回执不重新调用模型');
+                    await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.status = 'applied'`);
+                    await fireDecisionEvent('message_updated', [0]);
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`),
+                        'Agentic 召回 · 未命中 · 0 条事件', '历史已应用零事件回执也按实际事件数显示');
+                    await evaluate(`(() => {
+                        const receipt = window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt;
+                        receipt.status = 'not_applied'; receipt.detail = '关键词兜底检索失败：工作流执行异常';
+                    })()`);
+                    await fireDecisionEvent('message_updated', [0]);
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').textContent`), 'Agentic 召回 · 未应用');
+                    assert.equal(await evaluate(`document.querySelector('.engram-recall-status').title`), '关键词兜底检索失败：工作流执行异常');
                     assert.deepEqual(await evaluate('window.__errors'), []);
                     console.log(`PASS ${scenario.name}`);
                     continue;

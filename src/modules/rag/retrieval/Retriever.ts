@@ -42,6 +42,8 @@ export interface RetrievalResult {
     /** 本次检索已推进类脑状态，供同轮复查避免重复更新；不持久化。 */
     brainRoundApplied?: boolean;
     skippedReason?: string; // V1.4.4: 召回短路原因（如无可召回对象）
+    /** 检索流程异常；与正常零命中区分，仅随本次结果传递。 */
+    failureReason?: string;
     selectionStats?: RecallSelectionStats;
     filteredRecalls?: FilteredRecallItem[];
     relationTraces?: RelationTrace[];
@@ -261,12 +263,13 @@ class Retriever {
 
             return { ...(context.output as RetrievalResult || { entries: [], nodes: [] }),
                 brainRoundApplied: Boolean(context.data?.brainStats) };
-        } catch (error: any) {
+        } catch (error: unknown) {
+            const failureReason = (error instanceof Error ? error.message : String(error)) || '未知检索错误';
             Logger.error(LogModule.RAG_INJECT, 'Hybrid Search 工作流遭遇毁灭性失败', {
-                error: error.message,
-                stack: error.stack
+                error: failureReason,
+                stack: error instanceof Error ? error.stack : undefined
             });
-            return { entries: [], nodes: [] };
+            return { entries: [], nodes: [], failureReason };
         }
     }
 

@@ -998,3 +998,65 @@ it('复用缓存时消息被编辑，不能回写旧问题的处理标记或回�
     expect(retriever.search).toHaveBeenCalledTimes(2);
     expect(retriever.search).toHaveBeenLastCalledWith('新的问题', undefined);
 });
+
+
+it.each(['关键词兜底', '普通检索'])('%s失败不保存已兜底或成功缓存，立即重试仍执行检索', async mode => {
+    if (mode === '关键词兜底') {
+        enableAgentic([]);
+        vi.mocked(preprocessor.process).mockResolvedValue({ success: true, output: null, query: null,
+            rawOutput: '', recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 });
+    }
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], failureReason: '工作流执行异常' });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    const params: any = { automatic_trigger: false };
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', params, false);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        status: 'not_applied', events: 0, appliedDecision: '{"recalls":[]}',
+        detail: expect.stringContaining(mode === '关键词兜底' ? '关键词兜底检索失败：工作流执行异常' : '普通检索失败：工作流执行异常'),
+    }));
+    expect((injector as any).successfulRecall).toBeNull();
+    expect(params._engram_processed).toBeUndefined();
+    expect(context.chat[0]._engram_processed).toBeUndefined();
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenLastCalledWith([], [], expect.any(Function));
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [{ id: 'recovered', summary: '恢复后的事件' } as any], entries: [] });
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('regenerate', { automatic_trigger: false }, false);
+    expect(retriever.search).toHaveBeenCalledTimes(2);
+    expect(display).toHaveBeenLastCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        status: mode === '关键词兜底' ? 'fallback' : 'applied', events: 1,
+    }));
+});
+
+it.each(['跳过召回', '预算筛选'])('零事件回执保留%s原因，不将正常空结果误标为异常', async reason => {
+    enableAgentic([]);
+    const diagnostics = reason === '跳过召回'
+        ? { skippedReason: '当前没有向量化或归档条目，已跳过召回流程' }
+        : { selectionStats: { candidateEvents: 3, candidateEntities: 0, selectedEvents: 0,
+            selectedEntities: 0, tokens: 0, maxTokens: 1, protectedCount: 0,
+            filteredCounts: { '超过召回 Token 预算': 2, '相关性低于最终阈值': 1 } } };
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], ...diagnostics });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    const receipt = display.mock.calls[0][2];
+    expect(receipt).toMatchObject({ status: 'fallback', events: 0, appliedDecision: '{"recalls":[]}' });
+    expect(receipt.detail).not.toContain('检索失败');
+    expect(receipt.detail).toContain(reason === '跳过召回'
+        ? '当前没有向量化或归档条目' : '筛选原因：超过召回 Token 预算 2 条；相关性低于最终阈值 1 条');
+});
+
+it('关键词检索异常后复查成功，仍只应用实际恢复的事件', async () => {
+    enableAgentic([]);
+    const recalls = [{ id: 'recovered-agentic', score: 0.9, reason: '复查恢复事件' }];
+    vi.mocked(preprocessor.process)
+        .mockResolvedValueOnce({ success: true, output: null, query: null, rawOutput: '',
+            recallDecision: '{"recalls":[]}', agenticRecalls: [], processingTime: 10 })
+        .mockResolvedValueOnce({ success: true, output: null, query: null, rawOutput: '',
+            recallDecision: JSON.stringify({ recalls }), agenticRecalls: recalls, processingTime: 10 });
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], failureReason: '暂时的检索异常' });
+    const nodes = [{ id: 'recovered-agentic', summary: '实际恢复事件' }];
+    vi.spyOn(retriever, 'agenticSearch').mockResolvedValue({ nodes: nodes as any, entries: [], agenticDecisionAccepted: true });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenCalledWith('injector-A', context.chat[0], expect.objectContaining({ status: 'applied', events: 1 }));
+    expect(MacroService.refreshCacheWithNodes).toHaveBeenLastCalledWith(nodes, [], expect.any(Function));
+    expect((injector as any).successfulRecall).not.toBeNull();
+});

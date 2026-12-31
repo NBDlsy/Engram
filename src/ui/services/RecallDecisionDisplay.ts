@@ -663,12 +663,13 @@ export class RecallDecisionDisplay {
             const heading = document.createElement('div');
             heading.className = 'engram-recall-status';
             const agentic = Boolean(record.decision.trim()) || record.status === 'fallback';
+            // fallback 表示尝试过兜底，不代表最终召回成功；旧回执也按实际事件数展示。
             const status = record.status === 'applied'
-                ? !agentic && record.events === 0 ? '未命中' : '已应用'
-                : record.status === 'fallback' ? '未采用，已兜底' : '未应用';
-            const count = agentic && record.status === 'applied' && record.events === 0
-                ? ' · 空决策（0 条事件）'
-                : record.status !== 'not_applied' ? ` · ${record.events} 条事件` : '';
+                ? record.events === 0 ? '未命中' : '已应用'
+                : record.status === 'fallback'
+                    ? record.events === 0 ? '未采用，兜底未命中' : '未采用，已兜底'
+                    : '未应用';
+            const count = record.status !== 'not_applied' ? ` · ${record.events} 条事件` : '';
             heading.textContent = `${agentic ? 'Agentic 召回' : '记忆召回'} · ${status}${count}`;
             // 具体失败或未采用原因保留为提示，不再重复占用一行正文。
             heading.title = record.detail;

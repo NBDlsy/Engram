@@ -514,8 +514,10 @@ class Injector {
                             if (recallResult.nodes.length === 0 && recallConfig.useAgenticRAG
                                 && recallConfig.usePreprocessing && preprocessorConfig.enabled && preprocessorConfig.autoTrigger
                                 && !(isRetry && wasProcessed)) {
-                                retryDetail = '关键词兜底未命中，已追加一次召回复查。';
-                                Logger.info(LogModule.RAG_INJECT, '关键词兜底未命中，追加一次召回复查');
+                                retryDetail = recallResult.failureReason
+                                    ? '关键词兜底检索失败，已追加一次召回复查。'
+                                    : '关键词兜底未命中，已追加一次召回复查。';
+                                Logger.info(LogModule.RAG_INJECT, retryDetail);
                                 // 首次检索可能已处理实体或被最终预算淘汰的事件；复查不重复推进类脑。
                                 const retryOptions = recallResult.brainRoundApplied ? { skipBrainUpdate: true } : {};
                                 try {
@@ -555,10 +557,13 @@ class Injector {
                             if (!await this.applyRecallResult(recallResult, isCurrent)) {return;}
                             appliedResult = recallResult;
                             if (decisionReceipt) {
-                                decisionReceipt.status = ragHandled ? 'applied'
-                                    : keywordFallback || decisionReceipt.decision ? 'fallback' : 'applied';
+                                decisionReceipt.status = recallResult.failureReason ? 'not_applied'
+                                    : ragHandled ? 'applied'
+                                        : keywordFallback || decisionReceipt.decision ? 'fallback' : 'applied';
                                 Object.assign(decisionReceipt, appliedRecallReceipt(recallResult));
-                                decisionReceipt.detail = retryDetail + (ragHandled
+                                decisionReceipt.detail = retryDetail + (recallResult.failureReason
+                                    ? `${keywordFallback ? '关键词兜底检索' : '普通检索'}失败：${recallResult.failureReason}`
+                                    : ragHandled
                                     ? `召回复查命中，注入 ${recallResult.nodes.length} 条事件。`
                                     : keywordFallback
                                     ? `Agentic 未召回事件，已执行关键词兜底，${recallResult.nodes.length
@@ -569,11 +574,21 @@ class Injector {
                                             ? `注入 ${recallResult.nodes.length} 条事件。` : '未命中相关事件。'}`);
                                 const limited = recallResult.selectionStats?.filteredCounts['超过最终事件数量'] || 0;
                                 if (ragHandled && limited) {decisionReceipt.detail += `按最终事件上限过滤 ${limited} 条。`;}
+                                if (!recallResult.failureReason && recallResult.nodes.length === 0) {
+                                    if (recallResult.skippedReason) {decisionReceipt.detail += recallResult.skippedReason + '。';}
+                                    const filtered = Object.entries(recallResult.selectionStats?.filteredCounts || {})
+                                        .filter(([, count]) => count > 0).map(([reason, count]) => `${reason} ${count} 条`);
+                                    if (filtered.length) {decisionReceipt.detail += `筛选原因：${filtered.join('；')}。`;}
+                                }
                             }
-                            Logger.info(LogModule.RAG_INJECT, '传统召回结果已应用', {
-                                events: recallResult.nodes.length,
-                                entities: recallResult.recalledEntities?.length || 0
-                            });
+                            if (recallResult.failureReason) {
+                                Logger.warn(LogModule.RAG_INJECT, '传统召回失败，未应用检索结果', { error: recallResult.failureReason });
+                            } else {
+                                Logger.info(LogModule.RAG_INJECT, recallResult.nodes.length ? '传统召回结果已应用' : '传统检索已完成，未召回事件', {
+                                    events: recallResult.nodes.length,
+                                    entities: recallResult.recalledEntities?.length || 0
+                                });
+                            }
                         }
                     } catch (error) {
                         if (decisionReceipt) {
@@ -643,7 +658,9 @@ class Injector {
                         recallDecisionDisplay.recordPending(chatId, finalOutput, decisionReceipt);
                     }
                 }
-                completed = shouldTriggerRecall ? appliedResult !== undefined : preprocessResult?.success === true;
+                // 失败不能缓存成成功的空召回，否则重试只会复用失败回执而不再检索。
+                completed = shouldTriggerRecall ? appliedResult !== undefined && !appliedResult.failureReason
+                    : preprocessResult?.success === true;
                 if (completed) {
                     this.successfulRecall = {
                         chatId, messageIndex: lastMessageIndex, text: finalOutput,

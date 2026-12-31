@@ -16,6 +16,7 @@ import { rerankService } from '@/modules/rag/retrieval/Reranker';
 import { retriever } from '@/modules/rag/retrieval/Retriever';
 import { KeywordScorer } from '@/modules/rag/retrieval/KeywordScorer';
 import type { JobContext } from '@/modules/workflow/core/JobContext';
+import { WorkflowEngine } from '@/modules/workflow/core/WorkflowEngine';
 import { KeywordRetrieveStep } from '@/modules/workflow/steps/rag/KeywordRetrieveStep';
 import { RerankMergeStep } from '@/modules/workflow/steps/rag/RerankMergeStep';
 import { VectorRetrieveStep } from '@/modules/workflow/steps/rag/VectorRetrieveStep';
@@ -127,6 +128,12 @@ afterEach(() => {
 });
 
 describe('Agentic 关键词兜底', () => {
+    it.each([new Error('关键词工作流失败'), '关键词工作流失败'])('检索异常不伪装为正常零命中（%s）', async error => {
+        vi.spyOn(WorkflowEngine, 'run').mockRejectedValueOnce(error);
+        const result = await retriever.search('Alice', undefined, { keywordFallback: true, mode: 'keyword' });
+        expect(result).toMatchObject({ nodes: [], entries: [], failureReason: '关键词工作流失败' });
+    });
+
     it('没有归档候选时仍执行关键词步骤，并如实返回空结果', async () => {
         config.useKeywordRecall = false;
         const scan = vi.spyOn(KeywordRetrieveStep.prototype, 'execute');
@@ -134,6 +141,7 @@ describe('Agentic 关键词兜底', () => {
         expect(scan).toHaveBeenCalledTimes(1);
         expect(result.nodes).toEqual([]);
         expect(result.skippedReason).toBeUndefined();
+        expect(result.failureReason).toBeUndefined();
     });
 
     it('关闭关键词和开启远程检索时，兜底仍用本地关键词且不改保存配置', async () => {
