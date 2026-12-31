@@ -133,7 +133,7 @@
     border-bottom: 1px solid rgba(128, 128, 128, 0.2);
     font-size: 12px;
     line-height: 1.4;
-    white-space: nowrap !important;
+    white-space: normal !important;
 }
 
 #chat .engram-recall-item:last-child {
@@ -147,15 +147,10 @@
 }
 
 #chat .engram-recall-text {
-    display: -webkit-box;
-    flex: 1 1 auto;
+    display: block;
+    flex: 1 1 0;
     min-width: 0;
-    max-height: 2.8em;
-    overflow: hidden;
-    text-overflow: ellipsis;
     overflow-wrap: anywhere;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
     white-space: normal !important;
 }
 

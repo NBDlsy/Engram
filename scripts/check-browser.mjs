@@ -346,8 +346,8 @@ try {
         { name: '回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true },
         { name: '窄屏回执实际列表与标题一致及刷新恢复', query: '?decision-display=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, mobile: true },
         { name: '酒馆正则仅展示最终列表及紧凑排版', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, receiptCounts: true, decisionNative: true, mobile: true },
-        { name: '八条长摘要回执两行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
-        { name: '窄屏八条长摘要回执两行展示与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
+        { name: '八条长摘要回执自动换行与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true },
+        { name: '窄屏八条长摘要回执自动换行与旧快照恢复', query: '?decision-display=1&decision-native=1&receipt-history=1', decisionDisplay: true, compactReceipt: true, mobile: true },
         { name: 'Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true },
         { name: '窄屏 Agentic 最终事件上限20与超限过滤', query: '?decision-display=1', decisionDisplay: true, agenticLimit: true, mobile: true },
         { name: 'Agentic 首次空决策复查与删除立即重发', query: '?decision-display=1', decisionDisplay: true, firstSend: true },
@@ -687,7 +687,7 @@ try {
                     summary: '旧版简述 ' + index + ' (Burnin 因果 | 逻辑):\n' + ('长正文哨兵 ' + index + ' ').repeat(240)
                         + '<img src=x onerror="window.__receiptSummaryExecuted=true">完整正文尾部 ' + index,
                     timestamp: 100 + index, level: 0, is_archived: true, is_embedded: false, significance_score: 0.5,
-                    structured_kv: { event: '精简事件标题 ' + index } }));
+                    structured_kv: { event: index === 0 ? '完整事件标题 ' + '长标题内容'.repeat(20) + '标题尾部哨兵' : '精简事件标题 ' + index } }));
                 await waitFor(`indexedDB.databases().then(items => items.some(item => item.name === 'Engram_' + window.SillyTavern.getContext().chatId))`);
                 await evaluate(`new Promise((resolve, reject) => {
                     const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
@@ -753,8 +753,6 @@ try {
                     const actual = await evaluate(`JSON.parse(window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.appliedDecision).recalls`);
                     assert.deepEqual(displayed.map(item => ({ id: item.id, score: item.score })),
                         actual.map(item => ({ id: item.id, score: item.score })), '总结展示保持实际 ID、最终分数和顺序');
-                    assert.ok(displayed.every(item => Array.from(item.summary || '').length <= 203
-                        && Array.from(item.reason || '').length <= 203), '主回忆录标题、正文及理由保持有界长度');
                     const nodes = await evaluate(`new Promise((resolve, reject) => {
                         const request = indexedDB.open('Engram_' + window.SillyTavern.getContext().chatId);
                         request.onerror = () => reject(request.error);
@@ -870,7 +868,7 @@ try {
                 }
                 if (scenario.compactReceipt) {
                     const selected = '<recall_decision>' + JSON.stringify({ recalls: compactEntries.map((event, index) => ({
-                        id: event.id, score: 0.96 - index * 0.02, reason: ('长理由 ' + index + ' ').repeat(80) + '理由尾部哨兵'
+                        id: event.id, score: 0.96 - index * 0.02, reason: ('长理由 ' + index + ' ').repeat(80) + 'EnglishWithoutSpaces'.repeat(12) + '理由尾部哨兵'
                     })) }) + '</recall_decision>';
                     await makeQuestion('检查八条长摘要回执', selected);
                     await waitFor(`document.querySelector('[data-testid="agentic-recall-receipt"]')?.dataset.status === 'applied'`);
@@ -879,7 +877,7 @@ try {
                     assert.deepEqual(saved.map(item => item.summary), compactEntries.map(event => event.summary), '完整八条正文仍随实际回执保存');
                     const main = await readMain();
                     assert.deepEqual(main.map(item => item.summary), compactEntries.map(event => event.structured_kv.event), '主列表使用固定事件标题');
-                    assert.ok(main.every(item => !item.reason.includes('理由尾部哨兵')), '长理由也收窄为简短说明');
+                    assert.deepEqual(main.map(item => item.reason), JSON.parse(selected.slice('<recall_decision>'.length, -'</recall_decision>'.length)).recalls.map(item => item.reason), '长理由完整保留，不再按字符数截短');
                     await evaluate(`document.querySelector('[data-testid="agentic-recall-result"] summary').click()`);
                     assert.equal(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').textContent.includes('长正文哨兵')`), false, '面板不铺开长摘要正文');
                     const assertRows = async () => {
@@ -901,17 +899,33 @@ try {
                                     && score.getBoundingClientRect().right <= number.getBoundingClientRect().left + 1
                                     && score.getBoundingClientRect().right <= textRect.left + 1 };
                         })`);
-                        assert.ok(layout.every(item => item.textHeight <= 2 * item.lineHeight + 1
-                            && item.rowHeight <= 2 * item.lineHeight + 8 && item.clamp === '2'
-                            && item.whiteSpace === 'normal' && item.overflow === 'hidden' && item.inBounds), '概述最多显示两行，窄屏不横向溢出');
-                        assert.ok(layout.some(item => item.textHeight > item.lineHeight + 1), '长内容实际展开到两行，不能以单行或关闭状态通过');
-                        assert.ok(layout.some(item => item.clipped), '超过两行的长内容保持省略');
+                        assert.ok(layout.every(item => item.clamp === 'none' && item.whiteSpace === 'normal'
+                            && item.overflow === 'visible' && !item.clipped && item.inBounds), '条目自动换行、无行数截断，窄屏不横向溢出');
+                        assert.ok(layout.some(item => item.textHeight > 2 * item.lineHeight + 1), '长内容实际展开超过两行');
+                        assert.ok(await evaluate(`(() => {
+                            const list = document.querySelector('.engram-recall-list');
+                            return list.scrollWidth <= list.clientWidth + 1 && list.scrollHeight > list.clientHeight + 1;
+                        })()`), '完整文字通过纵向滚动读取，不出现横向滚动');
+                        assert.ok(await evaluate(`Array.from(document.querySelectorAll('.engram-recall-text')).every(text =>
+                            text.textContent.endsWith('理由尾部哨兵'))`), '每条说明完整展示到末尾');
                         assert.ok(layout.every(item => item.scoreFirst), '评分在行首且几何位置位于序号和概述左侧');
                         assert.equal(await evaluate(`document.querySelectorAll('[data-testid="agentic-recall-full"]').length`), 0);
                     };
                     await assertRows();
+                    const wideHeight = await evaluate(`document.querySelector('.engram-recall-text').getBoundingClientRect().height`);
+                    await evaluate(`(() => {
+                        const handle = document.querySelector('.engram-recall-resize-handle');
+                        for (let index = 0; index < 8; index++) {
+                            handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+                        }
+                    })()`);
+                    assert.ok(Math.abs(await evaluate(`document.querySelector('.engram-recall-decision').getBoundingClientRect().width`) - 200) <= 1, '面板可收窄到200px');
+                    assert.ok(await evaluate(`document.querySelector('.engram-recall-text').getBoundingClientRect().height`) > wideHeight, '收窄后自动增加行数，不隐藏文字');
+                    await assertRows();
+                    await evaluate(`document.querySelector('.engram-recall-resize-handle').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }))`);
+                    await assertRows();
                     assert.ok(await evaluate(`document.querySelector('[data-testid="agentic-recall-receipt"]').getBoundingClientRect().height <= 400`), '八条总结在桌面和窄屏都保持有界高度');
-                    assert.ok(await evaluate(`window.__decisionDisplayCalls.every(call => !call.text.includes('长正文哨兵') && !call.text.includes('理由尾部哨兵'))`), '原生正则只接收总结文本');
+                    assert.ok(await evaluate(`window.__decisionDisplayCalls.every(call => !call.text.includes('长正文哨兵') && call.text.includes('理由尾部哨兵'))`), '原生正则接收完整说明，仍不额外铺开摘要正文');
                     const raw = selected.replace(/^<recall_decision>|<\/recall_decision>$/g, '').trim();
                     assert.equal(await evaluate(`window.SillyTavern.getContext().chat[0].extra.engram_recall_receipt.receipt.decision`), raw, '主显示收窄不改写模型原始决策');
                     assert.equal(await evaluate(`document.querySelectorAll('#chat img').length`), 0);
@@ -959,6 +973,7 @@ try {
                             const row = main.find(item => item.id === event.id);
                             assert.equal(row.summary, event.structured_kv.event, '保留每条事件的短标题');
                             assert.ok(row.reason.includes('长正文哨兵 ' + index), '标题后必须显示该事件的实际正文');
+                            assert.equal(row.reason, event.summary.slice(event.summary.indexOf('\n') + 1).replace(/\s+/g, ' ').trim(), '实际事件正文完整保留，包括超过200字符的尾部');
                             assert.equal(row.reason.includes('Burnin'), false, '正文跳过旧摘要的标题和因果元数据行');
                             assert.equal(row.reason.includes('人物 Alice'), false, '人物命中依据不能代替事件正文');
                         }
@@ -971,10 +986,11 @@ try {
                             const rows = Array.from(list.querySelectorAll('.engram-recall-text'));
                             return list.getBoundingClientRect().height <= 181 && rows.every(row => {
                                 const rect = row.getBoundingClientRect(), style = getComputedStyle(row);
-                                return rect.height <= 2 * parseFloat(style.lineHeight) + 1 && style.webkitLineClamp === '2'
+                                return style.webkitLineClamp === 'none' && style.whiteSpace === 'normal'
+                                    && row.scrollHeight <= row.clientHeight + 1
                                     && rect.left >= -1 && rect.right <= innerWidth + 1;
-                            }) && rows.some(row => row.scrollHeight > row.clientHeight + 1);
-                        })()`), '实际事件正文在两行和180px列表内显示，超长内容省略且窄屏不越界');
+                            }) && list.scrollWidth <= list.clientWidth + 1 && list.scrollHeight > list.clientHeight + 1;
+                        })()`), '实际事件正文完整换行，通过180px列表纵向滚动读取，窄屏不越界');
                     };
                     await assertKeywordContent();
                     await waitFor(`window.__savedReceiptChat?.[0]?.extra?.engram_recall_receipt?.receipt?.events === 9`);
@@ -1407,7 +1423,7 @@ try {
                 })()`), '召回回执应在消息内容区靠左排列');
                 assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-status')).textAlign`), 'left');
                 assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-decision summary')).textAlign`), 'left');
-                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-list')).textAlign`), 'left', '单行列表仍应便于阅读');
+                assert.equal(await evaluate(`getComputedStyle(document.querySelector('#chat .engram-recall-list')).textAlign`), 'left', '自动换行列表仍应便于阅读');
                 if (process.env.ENGRAM_BROWSER_SCREENSHOT_DIR) {
                     mkdirSync(resolve(process.env.ENGRAM_BROWSER_SCREENSHOT_DIR), { recursive: true });
                     const screenshot = await call('Page.captureScreenshot', { format: 'png' });

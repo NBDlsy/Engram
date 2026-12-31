@@ -8,7 +8,6 @@ import { getEventSource } from '@/data/EventIdentity';
 import { DEFAULT_RECALL_CONFIG, getDefaultAPISettings } from '@/config/types/defaults';
 import { DEFAULT_RECALL_RECEIPT_WIDTH, MIN_RECALL_RECEIPT_WIDTH, MAX_RECALL_RECEIPT_WIDTH,
     normalizeRecallReceiptWidth } from '@/config/types/rag';
-import { truncateRecallText } from '@/modules/rag/retrieval/QueryBuilder';
 import './RecallDecisionDisplay.css';
 
 export interface RecallDecisionReceipt {
@@ -707,28 +706,28 @@ function recallDecisionView(decision: string, localRetrieval: boolean): RecallDi
                 if (!recall || typeof recall !== 'object' || Array.isArray(recall)) {return recall;}
                 const { title, ...displayed } = recall;
                 const summary: string = typeof recall.summary === 'string' ? recall.summary : '';
-                summaryDetails[index] = truncateRecallText(summary, 2000);
-                matchReasons[index] = truncateRecallText(typeof recall.reason === 'string' ? recall.reason : '', 1000);
+                summaryDetails[index] = summary;
+                matchReasons[index] = typeof recall.reason === 'string' ? recall.reason : '';
                 const firstLine = summary.split(/\r?\n/).find(line => line.trim())?.trim() || '';
-                // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，只生成短概述。
+                // 兼容旧回执的烧录标题：事件标题 (因果 | 逻辑):，保留标题并展示完整说明。
                 const legacyTitle = /:\s*$/.test(firstLine) && /[\r\n]/.test(summary)
                     ? firstLine.replace(/:\s*$/, '').replace(/\s+\([^()]*\)\s*$/, '')
                     : firstLine.replace(/^\([^()]*\)\s*/, '');
-                const brief = truncateRecallText((typeof title === 'string' && title.trim() ? title : legacyTitle)
-                    .replace(/\s+/g, ' ').trim(), 60);
+                const brief = (typeof title === 'string' && title.trim() ? title : legacyTitle)
+                    .replace(/\s+/g, ' ').trim();
                 if (typeof recall.summary === 'string' || brief) {displayed.summary = brief;}
                 if (typeof recall.reason === 'string') {
-                    displayed.reason = truncateRecallText(recall.reason.replace(/\s+/g, ' ').trim(), 100);
+                    displayed.reason = recall.reason.replace(/\s+/g, ' ').trim();
                 }
                 if ((localRetrieval || Number.isFinite(recall.scoreDetails?.keywordScore)) && summary.trim()) {
                     const hasHeading = /[:：]\s*$/.test(firstLine) && /[\r\n]/.test(summary);
                     const body = (hasHeading ? summary.trim().slice(firstLine.length) : summary)
                         .replace(/^\([^()]*\)\s*/, '').replace(/\s+/g, ' ').trim();
                     if ((typeof title === 'string' && title.trim()) || hasHeading) {
-                        // 本地匹配依据只能说明命中词；两行正文应展示实际事件经过。
-                        displayed.reason = truncateRecallText(body, 200);
+                        // 本地匹配依据只能说明命中词；正文完整展示实际事件经过。
+                        displayed.reason = body;
                     } else {
-                        displayed.summary = truncateRecallText(body, 200);
+                        displayed.summary = body;
                         displayed.reason = '';
                     }
                 }
@@ -748,7 +747,7 @@ function recallDecisionView(decision: string, localRetrieval: boolean): RecallDi
                         .map(key => [key, recall.scoreDetails[key]])) } : {}),
                 ...(typeof recall.score === 'number' && Number.isFinite(recall.score) ? { score: recall.score } : {}) }))
             : undefined;
-        // 只缩短展示内容，实际回执、模型原文和注入摘要保持原样。
+        // 仅整理展示内容，实际回执、模型原文和注入摘要保持原样。
         return { text: `<recall_decision>\n${JSON.stringify(parsed)}\n</recall_decision>`, recalls };
     } catch {
         // 无法解析时保留已保存的结果文本。
