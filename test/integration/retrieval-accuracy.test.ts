@@ -1319,3 +1319,91 @@ describe('多人物聊天的本轮焦点', () => {
         expect(result.nodes.map(event => event.id)).toEqual(['background-0']);
     });
 });
+
+
+describe('关键词兜底的具体增强证据', () => {
+    it.each([false, true])('本轮仅指代时，摘要中的具体物品不被默认阈值淘汰（类脑=%s）', async brain => {
+        config.brainRecall = { ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: brain };
+        const event = eventNode('lost-watch', '旧友');
+        event.structured_kv.event = '归还物品';
+        event.summary = '旧友曾把怀表交给我，约好见面时归还。';
+        await getDbForChat(chatId).events.put(event);
+        const result = await retriever.search('你还记得那件事吗？', ['怀表'], { keywordFallback: true, skipContext: true });
+        expect(result.nodes.map(item => item.id)).toEqual(['lost-watch']);
+        expect(result.candidates?.[0].keywordEvidence.source).toBe('enhanced');
+        expect(result.candidates?.[0].keywordScore).toBeGreaterThanOrEqual(0.3);
+        expect(result.candidates?.[0].keywordScore).toBeLessThanOrEqual(0.34);
+        expect(embeddingService.embed).not.toHaveBeenCalled();
+        expect(rerankService.rerank).not.toHaveBeenCalled();
+    });
+
+    it('旧配置只保存类脑开关时，也保留默认容量并正常召回具体增强摘要', async () => {
+        config.brainRecall = { enabled: true } as typeof config.brainRecall;
+        const event = eventNode('legacy-brain-watch', '旧友');
+        event.structured_kv.event = '归还物品';
+        event.summary = '旧友曾把怀表交给我，约好见面时归还。';
+        await getDbForChat(chatId).events.put(event);
+        const result = await retriever.search('你还记得那件事吗？', ['怀表'], { keywordFallback: true, skipContext: true });
+        expect(result.nodes.map(item => item.id)).toEqual(['legacy-brain-watch']);
+        expect(brainRecallCache.getConfig().workingLimit).toBe(DEFAULT_BRAIN_RECALL_CONFIG.workingLimit);
+    });
+
+    it.each(['recent', 'background'])('具体增强词同时出现在%s时，不因主来源优先级再次漏召回', async source => {
+        const input = '你还记得那件事吗？';
+        tavern.chat = [{ is_user: false, mes: '我还留着那块怀表。' },
+            ...(source === 'background' ? [{ is_user: false, mes: '天气转凉了。' }, { is_user: false, mes: '雨停了。' }] : []),
+            { is_user: true, mes: input }];
+        const event = eventNode('context-watch', '旧友');
+        event.structured_kv.event = '归还物品';
+        event.summary = '旧友曾把怀表交给我，约好见面时归还。';
+        await getDbForChat(chatId).events.put(event);
+        const result = await retriever.search(input, ['怀表'], { keywordFallback: true });
+        expect(result.nodes.map(item => item.id)).toEqual(['context-watch']);
+        expect(result.candidates?.[0].keywordEvidence.source).toBe(source);
+    });
+
+    it.each(['标题', '地点', '时间锚点'])('具体增强%s可形成有效兜底候选', async field => {
+        const event = eventNode('specific-evidence', '旧友');
+        event.summary = '旧友的独立归档记录';
+        event.structured_kv.event = field === '标题' ? '归还怀表' : '归还物品';
+        event.structured_kv.location = field === '地点' ? ['钟楼'] : [];
+        event.structured_kv.time_anchor = field === '时间锚点' ? '2026-12-01' : '';
+        await getDbForChat(chatId).events.put(event);
+        const query = field === '标题' ? '归还怀表' : field === '地点' ? '钟楼' : '2026-12-01';
+        const result = await retriever.search('你还记得那件事吗？', [query], { keywordFallback: true, skipContext: true });
+        expect(result.nodes.map(item => item.id)).toEqual(['specific-evidence']);
+    });
+
+    it.each(['皇家', '普通讨论'])('增强泛词或所有事件共有的摘要词不跨过默认阈值：%s', async query => {
+        const events = ['common-one', 'common-two'].map(id => {
+            const event = eventNode(id, '旧友');
+            event.structured_kv.event = '独立经历';
+            event.summary = '在皇家进行普通讨论';
+            return event;
+        });
+        await getDbForChat(chatId).events.bulkPut(events);
+        const result = await retriever.search('你还记得那件事吗？', [query], { keywordFallback: true, skipContext: true });
+        expect(result.nodes).toEqual([]);
+        expect(result.filteredRecalls?.some(item => item.reason === '相关性低于最终阈值')).toBe(true);
+    });
+
+    it('仅增强人物命中沿用原有低权重，不因具体证据修复提高评分', () => {
+        const event = eventNode('person-only');
+        const scorer = new KeywordScorer('你还记得那件事吗？', '', '', 'Alice');
+        scorer.observe(event);
+        expect(scorer.score(event)?.keywordScore).toBeCloseTo(0.32);
+    });
+
+    it.each(['高阈值', 'Token预算'])('具体增强摘要仍遵守用户设置的%s', async limit => {
+        config.selection = { ...DEFAULT_RECALL_CONFIG.selection,
+            ...(limit === '高阈值' ? { minScore: 0.5 } : { maxTokens: 1 }) };
+        const event = eventNode('limited-watch', '旧友');
+        event.structured_kv.event = '归还物品';
+        event.summary = '旧友曾把怀表交给我，约好见面时归还。';
+        await getDbForChat(chatId).events.put(event);
+        const result = await retriever.search('你还记得那件事吗？', ['怀表'], { keywordFallback: true, skipContext: true });
+        expect(result.nodes).toEqual([]);
+        expect(result.filteredRecalls?.some(item => item.reason ===
+            (limit === '高阈值' ? '相关性低于最终阈值' : '超过召回 Token 预算'))).toBe(true);
+    });
+});

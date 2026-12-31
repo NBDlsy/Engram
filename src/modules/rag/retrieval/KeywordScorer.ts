@@ -88,21 +88,32 @@ export class KeywordScorer {
         if (!source) {return undefined;}
         const hit = evidence[source];
         const metadata = [...hit.roles, ...hit.locations];
-        const metadataStrength = metadata.reduce((sum, key) => sum + this.specificity(key), 0);
-        const topicStrength = hit.topics.reduce((sum, key) => sum + this.specificity(key), 0);
-        const summaryStrength = hit.summaryTerms.reduce((sum, key) => sum + this.specificity(key), 0);
-        let strength = (metadata.length ? 0.12 : 0) + Math.min(0.18, metadataStrength * 0.1)
-            + Math.min(0.25, topicStrength * 0.12) + Math.min(0.09, summaryStrength * 0.035)
-            + (hit.titleExact ? 0.2 : 0) + (hit.timeAnchorMatch ? 0.08 : 0) + (hit.roles.length && hit.locations.length ? 0.08 : 0);
         const base: Record<KeywordSource, number> = { current: 0.4, recent: 0.26, background: 0.16, enhanced: 0.12 };
         const cap: Record<KeywordSource, number> = { current: 0.96, recent: 0.52, background: 0.39, enhanced: 0.34 };
-        // 常见摘要词不靠堆积数量跨过阈值，独有物品等具体词仍可形成有效候选。
-        const summaryOnly = !metadata.length && !hit.topics.length && !hit.titleExact && !hit.timeAnchorMatch;
-        if (summaryOnly) {
-            const specificities = hit.summaryTerms.map(key => this.specificity(key));
-            strength = Math.min(0.14, Math.max(0, ...specificities) * 0.1
-                + specificities.filter(value => value >= 0.6).length * 0.015);
-        }
+        const specificEnhanced = (hit: KeywordMatchEvidence) => hit.titleExact || hit.timeAnchorMatch
+            || [...hit.locations, ...hit.topics, ...hit.summaryTerms]
+                .some(key => !isGenericRecallTerm(key) && this.specificity(key) >= 0.6);
+        // 主来源和增强证据共用同一评分，不创建第二套检索或降低最终筛选阈值。
+        const evidenceScore = (source: KeywordSource, hit: KeywordMatchEvidence) => {
+            const metadata = [...hit.roles, ...hit.locations];
+            const metadataStrength = metadata.reduce((sum, key) => sum + this.specificity(key), 0);
+            const topicStrength = hit.topics.reduce((sum, key) => sum + this.specificity(key), 0);
+            const summaryStrength = hit.summaryTerms.reduce((sum, key) => sum + this.specificity(key), 0);
+            let strength = (metadata.length ? 0.12 : 0) + Math.min(0.18, metadataStrength * 0.1)
+                + Math.min(0.25, topicStrength * 0.12) + Math.min(0.09, summaryStrength * 0.035)
+                + (hit.titleExact ? 0.2 : 0) + (hit.timeAnchorMatch ? 0.08 : 0) + (hit.roles.length && hit.locations.length ? 0.08 : 0);
+            // 常见摘要词不靠堆积数量跨过阈值，独有物品等具体词仍可形成有效候选。
+            const summaryOnly = !metadata.length && !hit.topics.length && !hit.titleExact && !hit.timeAnchorMatch;
+            if (summaryOnly) {
+                const specificities = hit.summaryTerms.map(key => this.specificity(key));
+                strength = Math.min(0.14, Math.max(0, ...specificities) * 0.1
+                    + specificities.filter(value => value >= 0.6).length * 0.015);
+            }
+            // 只有具体增强证据采用近期基础权重；泛词和仅人物命中仍沿用原有低权重。
+            const explicitEvidence = source === 'enhanced' && specificEnhanced(hit);
+            const sourceBase = explicitEvidence ? base.recent : base[source];
+            return Math.min(cap[source], (summaryOnly && !explicitEvidence ? sourceBase - 0.15 : sourceBase) + strength);
+        };
         // 共同人物可能让多条事件的主来源同分，但不能因此丢掉增强查询/近期对话的具体剧情。
         // 只补充主来源尚未命中的地点、主题、摘要、标题及时间锚点；重复人物不重复加分。
         const primaryKeys = new Set([...metadata, ...hit.topics, ...hit.summaryTerms].map(key => key.toLowerCase()));
@@ -117,8 +128,11 @@ export class KeywordScorer {
         // 模型增强词比普通近期背景更能定位具体事件；更早背景不参与补分，仍保留原来源优先级与上限。
         const recentBonus = source === 'current' ? supplementalStrength(evidence.recent) * 0.5 : 0;
         const enhancedBonus = source === 'current' || source === 'recent' ? supplementalStrength(evidence.enhanced) : 0;
-        const keywordScore = Math.min(cap[source], (summaryOnly ? base[source] - 0.15 : base[source]) + strength
-            + Math.max(recentBonus, enhancedBonus));
+        const primaryScore = Math.min(cap[source], evidenceScore(source, hit) + Math.max(recentBonus, enhancedBonus));
+        // 同一具体词也出现在近期/历史背景时，来源优先级不能覆盖已确认的增强证据；
+        // 取较高证据分而非叠加，增强证据仍受 0.34 上限限制，来源标签和本轮优先级保持不变。
+        const enhancedScore = specificEnhanced(evidence.enhanced) ? evidenceScore('enhanced', evidence.enhanced) : primaryScore;
+        const keywordScore = Math.max(primaryScore, enhancedScore);
         const describe = (label: string, hits: KeywordMatchEvidence) => {
             const parts = [hits.roles.length ? `人物 ${hits.roles.join('、')}` : '',
                 hits.locations.length ? `地点 ${hits.locations.join('、')}` : '',
@@ -133,6 +147,6 @@ export class KeywordScorer {
             keywordEvidence: { source, ...evidence },
             reason: [describe('本轮', evidence.current), describe('最近背景', evidence.recent),
                 source === 'background' ? describe('历史背景', evidence.background) : '',
-                source === 'enhanced' || enhancedBonus > 0 ? describe('增强查询', evidence.enhanced) : ''].filter(Boolean).join('；') };
+                source === 'enhanced' || enhancedBonus > 0 || enhancedScore > primaryScore ? describe('增强查询', evidence.enhanced) : ''].filter(Boolean).join('；') };
     }
 }

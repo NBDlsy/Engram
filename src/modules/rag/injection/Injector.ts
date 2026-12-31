@@ -579,6 +579,14 @@ class Injector {
                                     const filtered = Object.entries(recallResult.selectionStats?.filteredCounts || {})
                                         .filter(([, count]) => count > 0).map(([reason, count]) => `${reason} ${count} 条`);
                                     if (filtered.length) {decisionReceipt.detail += `筛选原因：${filtered.join('；')}。`;}
+                                    else if (recallResult.keywordIndexStats) {
+                                        const { totalEvents, candidateEvents } = recallResult.keywordIndexStats;
+                                        decisionReceipt.detail += totalEvents === 0
+                                            ? '当前聊天没有可召回的归档事件；未归档常驻事件不在此列表。'
+                                            : candidateEvents === 0
+                                                ? `已检查 ${totalEvents} 条归档事件，当前输入和增强关键词没有命中。`
+                                                : `关键词索引命中 ${candidateEvents} 条候选，但未形成有效事件结果。`;
+                                    }
                                 }
                             }
                             if (recallResult.failureReason) {

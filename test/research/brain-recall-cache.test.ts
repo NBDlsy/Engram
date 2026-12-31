@@ -49,6 +49,20 @@ describe('BrainRecallCache', () => {
         });
     });
 
+    it('仅保存开关的旧配置补齐默认值，不继承上一份配置的容量', () => {
+        cache.setConfig({ enabled: true } as typeof DEFAULT_BRAIN_RECALL_CONFIG);
+        expect(cache.getConfig()).toEqual({ ...DEFAULT_BRAIN_RECALL_CONFIG, enabled: true });
+        cache.nextRound();
+        expect(cache.process([makeCandidate('legacy')]).map(slot => slot.id)).toEqual(['legacy']);
+    });
+
+    it('补齐缺失配置不覆盖显式设置的零容量', () => {
+        cache.setConfig({ enabled: true, workingLimit: 0 } as typeof DEFAULT_BRAIN_RECALL_CONFIG);
+        expect(cache.getConfig().workingLimit).toBe(0);
+        cache.nextRound();
+        expect(cache.process([makeCandidate('disabled-capacity')])).toEqual([]);
+    });
+
     // ==================== 基础行为 ====================
 
     describe('基础行为', () => {

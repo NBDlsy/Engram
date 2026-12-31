@@ -1060,3 +1060,21 @@ it('关键词检索异常后复查成功，仍只应用实际恢复的事件', a
     expect(MacroService.refreshCacheWithNodes).toHaveBeenLastCalledWith(nodes, [], expect.any(Function));
     expect((injector as any).successfulRecall).not.toBeNull();
 });
+
+
+it.each([
+    { totalEvents: 0, candidateEvents: 0, detail: '当前聊天没有可召回的归档事件' },
+    { totalEvents: 12, candidateEvents: 0, detail: '已检查 12 条归档事件，当前输入和增强关键词没有命中' },
+    { totalEvents: 12, candidateEvents: 2, detail: '关键词索引命中 2 条候选，但未形成有效事件结果' },
+])('零结果保留实际关键词扫描诊断：$detail', async ({ totalEvents, candidateEvents, detail }) => {
+    enableAgentic([]);
+    vi.mocked(retriever.search).mockResolvedValue({ nodes: [], entries: [], keywordIndexStats: {
+        mode: 'index', totalEvents, candidateEvents, fallbackEvents: 0,
+        update: { mode: 'cached', changedEvents: 0, changedEntities: 0 }
+    } });
+    const display = vi.spyOn(recallDecisionDisplay, 'record').mockImplementation(() => {});
+    await handlers.get(TavernEventType.GENERATION_AFTER_COMMANDS)!('normal', { automatic_trigger: false }, false);
+    expect(display).toHaveBeenLastCalledWith('injector-A', context.chat[0], expect.objectContaining({
+        status: 'fallback', events: 0, detail: expect.stringContaining(detail),
+    }));
+});

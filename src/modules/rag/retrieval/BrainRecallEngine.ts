@@ -61,7 +61,8 @@ export class BrainRecallCache {
     }
 
     setConfig(config: BrainRecallConfig): void {
-        this.config = config;
+        // 兼容旧持久化配置仅保存开关或部分字段，不能让缺失容量导致所有候选被丢弃。
+        this.config = { ...DEFAULT_BRAIN_RECALL_CONFIG, ...config };
     }
 
     getConfig(): BrainRecallConfig {

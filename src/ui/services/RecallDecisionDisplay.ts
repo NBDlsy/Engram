@@ -513,7 +513,7 @@ export class RecallDecisionDisplay {
     }
 
     /** 沿用现有显示正则和折叠排版，展示最终召回列表。 */
-    private decisionContent(view: RecallDisplayView, index: number, depth: number): HTMLElement {
+    private decisionContent(view: RecallDisplayView, index: number, depth: number, detail = ''): HTMLElement {
         const native = this.nativeContent(view.text, index, depth);
         if (view.recalls !== undefined) {
             const nativeFold = native?.querySelector('details');
@@ -561,7 +561,7 @@ export class RecallDecisionDisplay {
             } else {
                 const empty = document.createElement('p');
                 empty.className = 'engram-recall-empty';
-                empty.textContent = '未召回相关事件';
+                empty.textContent = detail.trim() ? `未召回相关事件。${detail}` : '未召回相关事件';
                 fold.replaceChildren(summary, empty);
             }
             if (native && nativeFold) {
@@ -671,13 +671,13 @@ export class RecallDecisionDisplay {
                     : '未应用';
             const count = record.status !== 'not_applied' ? ` · ${record.events} 条事件` : '';
             heading.textContent = `${agentic ? 'Agentic 召回' : '记忆召回'} · ${status}${count}`;
-            // 具体失败或未采用原因保留为提示，不再重复占用一行正文。
+            // 保留标题提示；零事件时也在空列表正文展示，窄屏无需悬停即可查看原因。
             heading.title = record.detail;
             receipt.append(heading);
             if (record.appliedDecision !== undefined) {
                 const view = recallDecisionView(record.appliedDecision,
                     !record.decision.trim() || record.status === 'fallback');
-                const displayed = this.decisionContent(view, index, context.chat.length - index - 1);
+                const displayed = this.decisionContent(view, index, context.chat.length - index - 1, record.detail);
                 displayed.dataset.testid = 'agentic-recall-result';
                 receipt.append(displayed);
             } else if (record.status !== 'not_applied') {
